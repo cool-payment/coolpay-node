@@ -1,0 +1,66 @@
+{
+  "name": "@coolpay-id/node",
+  "version": "1.0.0",
+  "description": "SDK resmi CoolPay untuk Node.js dan TypeScript: checkout session, transaksi, payment link, metode pembayaran, dan verifikasi callback.",
+  "license": "MIT",
+  "author": "PT Hobicode Teknologi Indonesia",
+  "homepage": "https://coolpay.id",
+  "keywords": [
+    "coolpay",
+    "payment",
+    "payment-gateway",
+    "indonesia",
+    "qris",
+    "virtual-account",
+    "checkout"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "sideEffects": false,
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.cts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "test:live": "vitest run --config vitest.live.config.ts",
+    "test:types": "tsc -p test/types/tsconfig.json",
+    "test:smoke": "node test/smoke/esm.mjs && node test/smoke/cjs.cjs && node test/smoke/runtime.mjs",
+    "openapi:generate": "openapi-typescript openapi/merchant-api.json --output src/generated/openapi.ts --default-non-nullable false",
+    "openapi:check": "node scripts/openapi-check.mjs",
+    "check": "npm run typecheck && npm test && npm run build && npm run test:types && npm run test:smoke",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "openapi-typescript": "^7.13.0",
+    "tsup": "^8.5.1",
+    "typescript": "~5.9.3",
+    "vitest": "^4.1.12"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
