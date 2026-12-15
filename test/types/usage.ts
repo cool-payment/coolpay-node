@@ -1,0 +1,88 @@
+// Type tests of the built ESM declarations (dist/index.d.ts), resolved by the package name like a user would.
+import {
+  CoolPay,
+  CoolPayApiError,
+  CoolPayRateLimitError,
+  buildCheckoutItems,
+  type CheckoutSession,
+  type CoolPayEvent,
+  type Mode,
+  type Transaction,
+} from '@coolpay-id/node';
+
+const coolpay = new CoolPay('cp_test_sk_x', { baseUrl: 'http://127.0.0.1:3043', timeoutMs: 5000, maxRetries: 1 });
+const mode: Mode = coolpay.mode;
+void mode;
+
+export async function typed(): Promise<void> {
+  const session: CheckoutSession = await coolpay.checkoutSessions.create(
+    { merchant_ref: 'A-1', amount: 10000, items: buildCheckoutItems([], 10000, 0, 'Pesanan A-1') },
+    { idempotencyKey: 'A-1-10000', signal: AbortSignal.timeout(5000) },
+  );
+  const token: string = session.token;
+  void token;
+
+  // @ts-expect-error items is required
+  await coolpay.checkoutSessions.create({ merchant_ref: 'A-1', amount: 10000 });
+  // @ts-expect-error amount is a number of rupiah, not a string
+  await coolpay.checkoutSessions.create({ merchant_ref: 'A-1', amount: '10000', items: [] });
+  // @ts-expect-error unknown fields are refused by the API, and by the types
+  await coolpay.checkoutSessions.create({ merchant_ref: 'A-1', amount: 10000, items: [], fee: 1 });
+  // @ts-expect-error GET calls take no idempotency key
+  await coolpay.checkoutSessions.retrieve('id', { idempotencyKey: 'x' });
+
+  const details = await coolpay.checkoutSessions.retrieve(session.id);
+  const payment: Transaction | null = details.payment;
+  if (payment?.instructions) {
+    const code: string | null = payment.instructions.pay_code;
+    void code;
+  }
+
+  const page = await coolpay.transactions.list({ status: 'PAID', limit: 100 });
+  const cursor: string | null = page.next_cursor;
+  void cursor;
+  // @ts-expect-error status values are upper case
+  await coolpay.transactions.list({ status: 'paid' });
+
+  const methods = await coolpay.paymentMethods.list({ include_unavailable: true, group: 'va' });
+  const fee: number = methods.items[0]!.fee.flat;
+  void fee;
+  const fees = await coolpay.paymentMethods.fees({ amount: 50000, method: 'qris' });
+  void fees.items[0]!.net_amount;
+
+  const link = await coolpay.paymentLinks.create({ title: 'Donasi', amount: 25000, reusable: true, max_uses: null });
+  void link.url;
+  const closed = await coolpay.transactions.close('TEST-0001', { idempotencyKey: 'close-TEST-0001' });
+  void closed.paid_count;
+}
+
+export function handle(rawBody: string, header: string | undefined, secret: string): string {
+  const event: CoolPayEvent = CoolPay.webhooks.constructEvent(rawBody, header, secret);
+  switch (event.event) {
+    case 'payment.succeeded': {
+      const paidAt: string = event.paid_at;
+      return `${event.merchant_ref} paid at ${paidAt} by ${event.method}`;
+    }
+    case 'payment.failed':
+    case 'payment.expired': {
+      // @ts-expect-error paid_at may be null for failed and expired payments
+      const paidAt: string = event.paid_at;
+      return `${event.status} ${paidAt}`;
+    }
+  }
+}
+
+export function errors(err: unknown): number | null {
+  if (err instanceof CoolPayRateLimitError) return err.retryAfter;
+  if (err instanceof CoolPayApiError) {
+    const code: string = err.code;
+    const requestId: string | null = err.requestId;
+    void code;
+    void requestId;
+    return err.status;
+  }
+  return null;
+}
+
+// @ts-expect-error the constructor needs the secret key
+new CoolPay();
