@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { inspect } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { CoolPay, CoolPayApiError, VERSION } from '../src/index.js';
+import { CoolPay, CoolPayApiError, isLoopbackHost, VERSION } from '../src/index.js';
 import { apiError, json, LIVE_KEY, mockFetch, SESSION, TEST_KEY } from './helpers.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -56,6 +56,36 @@ describe('constructor', () => {
     expect(() => new CoolPay(TEST_KEY, { maxRetries: -1 })).toThrow(/maxRetries/);
     expect(() => new CoolPay(TEST_KEY, { maxRetries: 1.5 })).toThrow(/maxRetries/);
     expect(new CoolPay(TEST_KEY, { baseUrl: 'http://127.0.0.1:3043/' }).baseUrl).toBe('http://127.0.0.1:3043');
+  });
+
+  it.each([
+    'http://api.coolpay.id',
+    'http://api-local.coolpay.id',
+    'http://10.0.0.5:3043',
+    'http://127.0.0.2:3043',
+    'http://localhost.example.com',
+    'http://[::2]:3043',
+  ])('refuses plain http to %s: the secret key travels in every request', (baseUrl) => {
+    expect(() => new CoolPay(TEST_KEY, { baseUrl })).toThrow(/must use https/);
+    expect(() => new CoolPay(TEST_KEY, { baseUrl })).toThrow(/localhost, 127\.0\.0\.1, and ::1/);
+  });
+
+  it.each([
+    ['https://api.coolpay.id', 'https://api.coolpay.id'],
+    ['https://api-local.coolpay.id/', 'https://api-local.coolpay.id'],
+    ['http://localhost:3043', 'http://localhost:3043'],
+    ['http://LOCALHOST:3043/', 'http://localhost:3043'],
+    ['http://127.0.0.1:3043', 'http://127.0.0.1:3043'],
+    ['http://[::1]:3043', 'http://[::1]:3043'],
+  ])('accepts %s', (baseUrl, normalized) => {
+    expect(new CoolPay(TEST_KEY, { baseUrl }).baseUrl).toBe(normalized);
+  });
+
+  it('isLoopbackHost knows the three loopback hosts only', () => {
+    for (const host of ['localhost', 'LocalHost', '127.0.0.1', '::1', '[::1]']) expect(isLoopbackHost(host), host).toBe(true);
+    for (const host of ['127.0.0.2', '0.0.0.0', 'localhost.example.com', 'api.coolpay.id', '::2', '']) {
+      expect(isLoopbackHost(host), host).toBe(false);
+    }
   });
 
   it('requires a fetch implementation', () => {

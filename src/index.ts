@@ -1,4 +1,4 @@
-export { CoolPay, DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_MS } from './client.js';
+export { CoolPay, DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_MS, isLoopbackHost } from './client.js';
 export type { AppInfo, CoolPayOptions, PostRequestOptions, RequestOptions } from './client.js';
 export { CheckoutSessions, PaymentLinks, PaymentMethods, Transactions } from './resources.js';
 export {

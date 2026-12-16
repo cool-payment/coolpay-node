@@ -23,7 +23,10 @@ export interface AppInfo {
 }
 
 export interface CoolPayOptions {
-  /** Default `https://api.coolpay.id` (sandbox and live share it). Point it at a test server in your tests. */
+  /**
+   * Default `https://api.coolpay.id` (sandbox and live share it). Must be https; plain http is accepted only for
+   * `localhost`, `127.0.0.1`, and `::1`, for a test server on the same machine.
+   */
   baseUrl?: string;
   /** Per attempt, including reading the body. Default 30,000. */
   timeoutMs?: number;
@@ -101,18 +104,35 @@ function validateSecretKey(secretKey: unknown): asserts secretKey is string {
   }
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+
+/**
+ * Whether a URL host is this machine: `localhost`, `127.0.0.1`, or `::1` (with or without brackets). Plain http is
+ * accepted only there, for a CoolPay stack running on the same machine.
+ */
+export function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTS.has(host.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1'));
+}
+
 function normalizeBaseUrl(baseUrl: string): string {
   let url: URL;
   try {
     url = new URL(baseUrl);
   } catch {
-    throw new TypeError('CoolPay: baseUrl must be an absolute http(s) URL, for example https://api.coolpay.id.');
+    throw new TypeError('CoolPay: baseUrl must be an absolute https URL, for example https://api.coolpay.id.');
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-    throw new TypeError('CoolPay: baseUrl must use http or https.');
+    throw new TypeError('CoolPay: baseUrl must use https.');
   }
   if (url.search || url.hash || url.username || url.password) {
     throw new TypeError('CoolPay: baseUrl must not contain credentials, a query, or a fragment.');
+  }
+  if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
+    // The secret key travels in the Authorization header of every request.
+    throw new TypeError(
+      'CoolPay: baseUrl must use https (the secret key travels in every request); plain http is allowed only for ' +
+        'localhost, 127.0.0.1, and ::1.',
+    );
   }
   return url.href.replace(/\/+$/, '');
 }
