@@ -3,6 +3,7 @@ import type {
   CheckoutSession,
   CheckoutSessionCreateParams,
   CheckoutSessionDetails,
+  Mode,
   PaymentLink,
   PaymentLinkCreateParams,
   PaymentMethodFees,
@@ -49,21 +50,139 @@ function params<T extends object>(value: T, name: string): T {
   return value;
 }
 
-export class CheckoutSessions {
-  readonly #request: Requester;
+/**
+ * A checkout session kept with an order (for example in a JSON column), so the same session can be shown again
+ * instead of creating a new one. What `checkoutSessions.forOrder()` returns; pass it back next time.
+ */
+export interface StoredCheckoutSession {
+  id: string;
+  token: string;
+  /** The amount the session was created for, in whole rupiah. */
+  amount: number;
+  mode: Mode;
+  expires_at: string;
+  /** 1 for the order's first session, one higher for every new one. Part of the `Idempotency-Key`. */
+  attempt: number;
+}
 
-  constructor(request: Requester) {
+export interface OrderCheckoutSession extends StoredCheckoutSession {
+  /** `true` when the stored session was handed back without calling CoolPay. */
+  reused: boolean;
+}
+
+export interface ForOrderOptions extends RequestOptions {
+  /** Start of the `Idempotency-Key`, 1 to 60 printable ASCII characters without spaces. Default `order`. */
+  keyPrefix?: string;
+}
+
+// Printable ASCII without spaces, so the Idempotency-Key stays within the API's 255 printable characters.
+const ORDER_ID_PATTERN = /^[\x21-\x7e]{1,120}$/;
+const KEY_PREFIX_PATTERN = /^[\x21-\x7e]{1,60}$/;
+
+export class CheckoutSessions {
+  /**
+   * A stored session is reused only while at least this many seconds remain: a virtual account needs 10 minutes
+   * and QRIS 15 minutes when the customer picks the method.
+   */
+  static readonly MIN_REMAINING_SECONDS = 1200;
+
+  readonly #request: Requester;
+  readonly #mode: Mode;
+
+  constructor(request: Requester, mode: Mode) {
     this.#request = request;
+    this.#mode = mode;
   }
 
   /**
    * `POST /v1/checkout/sessions`: creates a session for the payment popup. Send `token` to the browser
    * (`CoolPay.pay(token)`), keep `id` on your server to read the status later.
    *
-   * Pass a stable `idempotencyKey` per order and amount so a double click returns the same session.
+   * CoolPay replays the stored answer of an `Idempotency-Key` for 24 hours: the same key with the same body returns
+   * the first session even after it expired, and the same key with another body is refused (422). For an order's
+   * session use `forOrder()`, which keeps the session with the order and puts an attempt number in the key.
    */
   async create(params_: CheckoutSessionCreateParams, options?: PostRequestOptions): Promise<CheckoutSession> {
     return await this.#request({ method: 'POST', path: '/v1/checkout/sessions', body: params(params_, 'params') }, options);
+  }
+
+  /**
+   * The session to show for an order: the stored one while it can still be paid, otherwise a new one. Store the
+   * result with the order and pass it back as `stored` next time.
+   *
+   * The stored session is reused while its amount and mode are the same and at least 20 minutes remain
+   * (`MIN_REMAINING_SECONDS`). Otherwise a new session is created with the `Idempotency-Key`
+   * `<keyPrefix>-<orderId>-<amount>-<attempt>`, the attempt one higher than the stored one, so an expired session
+   * is never replayed and a double click while the request runs still gets one session.
+   *
+   * ```ts
+   * const session = await coolpay.checkoutSessions.forOrder(order.number, params, order.coolpaySession);
+   * await saveOrder({ ...order, coolpaySession: session });
+   * res.json({ token: session.token });
+   * ```
+   *
+   * @param orderId Your order's identifier, 1 to 120 printable ASCII characters without spaces (or a whole number).
+   * @param stored What `forOrder` returned last time for this order, or `null`. Anything malformed is treated as no
+   *   usable session (its `attempt` still counts when it is a positive whole number).
+   * @throws {TypeError} when `params.amount`, `orderId`, or `keyPrefix` is invalid, before any request.
+   */
+  async forOrder(
+    orderId: string | number,
+    params_: CheckoutSessionCreateParams,
+    stored?: unknown,
+    options: ForOrderOptions = {},
+  ): Promise<OrderCheckoutSession> {
+    const amount = params(params_, 'params').amount;
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      throw new TypeError('CoolPay: params.amount must be a positive whole number of rupiah.');
+    }
+    const order = typeof orderId === 'number' && Number.isSafeInteger(orderId) ? String(orderId) : orderId;
+    if (typeof order !== 'string' || !ORDER_ID_PATTERN.test(order)) {
+      throw new TypeError('CoolPay: orderId must be 1 to 120 printable ASCII characters without spaces.');
+    }
+    const { keyPrefix = 'order', ...requestOptions } = options;
+    if (typeof keyPrefix !== 'string' || !KEY_PREFIX_PATTERN.test(keyPrefix)) {
+      throw new TypeError('CoolPay: keyPrefix must be 1 to 60 printable ASCII characters without spaces.');
+    }
+
+    if (this.reusable(stored, amount)) {
+      const { id, token, mode, expires_at, attempt } = stored as StoredCheckoutSession;
+      return { id, token, amount, mode, expires_at, attempt, reused: true };
+    }
+
+    const previous = stored !== null && typeof stored === 'object' ? (stored as { attempt?: unknown }).attempt : undefined;
+    const attempt = (typeof previous === 'number' && Number.isSafeInteger(previous) && previous > 0 ? previous : 0) + 1;
+    const session = await this.create(params_, {
+      ...requestOptions,
+      idempotencyKey: `${keyPrefix}-${order}-${amount}-${attempt}`,
+    });
+    return {
+      id: session.id,
+      token: session.token,
+      amount,
+      mode: session.mode ?? this.#mode,
+      expires_at: session.expires_at,
+      attempt,
+      reused: false,
+    };
+  }
+
+  /**
+   * Whether a stored session can be shown again for this amount: well formed, the same amount and mode as this
+   * client, and at least `MIN_REMAINING_SECONDS` before `expires_at`.
+   */
+  reusable(stored: unknown, amount: number): boolean {
+    if (stored === null || typeof stored !== 'object') return false;
+    const record = stored as Record<string, unknown>;
+    for (const field of ['id', 'token', 'mode', 'expires_at']) {
+      if (typeof record[field] !== 'string' || record[field] === '') return false;
+    }
+    const attempt = record.attempt;
+    if (record.amount !== amount || record.mode !== this.#mode) return false;
+    if (typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1) return false;
+    const expiresAt = Date.parse(record.expires_at as string);
+    if (Number.isNaN(expiresAt)) return false;
+    return expiresAt - Date.now() >= CheckoutSessions.MIN_REMAINING_SECONDS * 1000;
   }
 
   /** `GET /v1/checkout/sessions/{id}`: the session status, the fallback when a callback does not arrive. */

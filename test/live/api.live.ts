@@ -57,6 +57,25 @@ describe('live API', () => {
     expect(details).toMatchObject({ id: first.id, status: 'open', payment: null, merchant_ref: `${run}-S` });
   });
 
+  it('forOrder reuses the stored session and creates a new one (next attempt) when too little time is left', async () => {
+    const params = { merchant_ref: `${run}-F`, amount: 50000, items: [{ name: 'Kopi Gayo', qty: 1, price: 50000 }], expires_in: 3600 };
+    const first = await coolpay.checkoutSessions.forOrder(`${run}-F`, params, null, { keyPrefix: 'live-test' });
+    expect(first).toMatchObject({ amount: 50000, mode: 'sandbox', attempt: 1, reused: false });
+
+    const reused = await coolpay.checkoutSessions.forOrder(`${run}-F`, params, JSON.parse(JSON.stringify(first)), { keyPrefix: 'live-test' });
+    expect(reused).toEqual({ ...first, reused: true });
+
+    // The same order once its session is about to expire: attempt 2 is a new key, so CoolPay creates a new
+    // session instead of replaying the first answer.
+    const nearlyExpired = { ...first, expires_at: new Date(Date.now() + 5 * 60_000).toISOString() };
+    const second = await coolpay.checkoutSessions.forOrder(`${run}-F`, params, nearlyExpired, { keyPrefix: 'live-test' });
+    expect(second).toMatchObject({ attempt: 2, reused: false, amount: 50000, mode: 'sandbox' });
+    expect(second.id).not.toBe(first.id);
+    expect(second.token).not.toBe(first.token);
+    expect(Date.parse(second.expires_at) - Date.now()).toBeGreaterThan(50 * 60_000);
+    expect((await coolpay.checkoutSessions.retrieve(second.id)).status).toBe('open');
+  });
+
   it('maps amount_mismatch with its details', async () => {
     const error = await coolpay.checkoutSessions
       .create({ merchant_ref: `${run}-M`, amount: 50000, shipping_fee: 1000, items: [{ name: 'A', qty: 1, price: 50000 }] })

@@ -52,9 +52,11 @@ export interface RequestOptions {
 
 export interface PostRequestOptions extends RequestOptions {
   /**
-   * `Idempotency-Key`, 1 to 255 printable ASCII characters. Pass a key that is stable per order and amount (for
-   * example `order-123-50000`): a double click or a retry then returns the same session instead of a new one.
-   * Without it the SDK sends a random UUID, which protects only its own retries of this one call.
+   * `Idempotency-Key`, 1 to 255 printable ASCII characters. CoolPay replays the stored answer of a key for 24 hours:
+   * the same key with the same body returns the first answer (even a session that has expired since), and with
+   * another body it is refused (422). So never build the key from the order and amount alone: add an attempt
+   * number and raise it when you need a new session (`checkoutSessions.forOrder()` does this for you).
+   * Without a key the SDK sends a random UUID, which protects only its own retries of this one call.
    */
   idempotencyKey?: string;
 }
@@ -254,7 +256,7 @@ function toApiError(result: AttemptResult): { error: CoolPayApiError; retryAfter
  *
  * ```ts
  * const coolpay = new CoolPay(process.env.COOLPAY_SECRET_KEY!);
- * const session = await coolpay.checkoutSessions.create({ ... }, { idempotencyKey: `order-${order.id}` });
+ * const session = await coolpay.checkoutSessions.forOrder(order.id, { ... }, order.coolpaySession);
  * ```
  */
 export class CoolPay {
@@ -297,7 +299,7 @@ export class CoolPay {
     this.#fetch = fetchImpl;
 
     const requester: Requester = (spec, requestOptions) => this.#request(spec, requestOptions);
-    this.checkoutSessions = new CheckoutSessions(requester);
+    this.checkoutSessions = new CheckoutSessions(requester, this.mode);
     this.transactions = new Transactions(requester);
     this.paymentLinks = new PaymentLinks(requester);
     this.paymentMethods = new PaymentMethods(requester);

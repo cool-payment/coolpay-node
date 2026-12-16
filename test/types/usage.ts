@@ -1,12 +1,16 @@
 // Type tests of the built ESM declarations (dist/index.d.ts), resolved by the package name like a user would.
 import {
+  CheckoutSessions,
   CoolPay,
   CoolPayApiError,
   CoolPayRateLimitError,
+  CoolPayServerError,
   buildCheckoutItems,
   type CheckoutSession,
   type CoolPayEvent,
   type Mode,
+  type OrderCheckoutSession,
+  type StoredCheckoutSession,
   type Transaction,
 } from '@coolpay-id/node';
 
@@ -92,8 +96,27 @@ export function handleBoth(rawBody: string, header: string | null, sandbox: stri
   return `${mode} ${flag} ${secretMode}`;
 }
 
+export async function forOrder(stored: unknown): Promise<StoredCheckoutSession> {
+  const session: OrderCheckoutSession = await coolpay.checkoutSessions.forOrder(
+    'A-1',
+    { merchant_ref: 'A-1', amount: 10000, items: buildCheckoutItems([], 10000, 0, 'Pesanan A-1') },
+    stored,
+    { keyPrefix: 'toko', timeoutMs: 5000 },
+  );
+  const reused: boolean = session.reused;
+  const attempt: number = session.attempt;
+  void reused;
+  void attempt;
+  // @ts-expect-error forOrder builds the idempotency key itself
+  await coolpay.checkoutSessions.forOrder('A-1', { merchant_ref: 'A-1', amount: 10000, items: [] }, null, { idempotencyKey: 'x' });
+  const min: number = CheckoutSessions.MIN_REMAINING_SECONDS;
+  void min;
+  return session;
+}
+
 export function errors(err: unknown): number | null {
   if (err instanceof CoolPayRateLimitError) return err.retryAfter;
+  if (err instanceof CoolPayServerError) return err.retryAfter;
   if (err instanceof CoolPayApiError) {
     const code: string = err.code;
     const requestId: string | null = err.requestId;

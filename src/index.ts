@@ -8,6 +8,7 @@ export {
 } from './client.js';
 export type { AppInfo, CoolPayOptions, PostRequestOptions, RequestOptions } from './client.js';
 export { CheckoutSessions, PaymentLinks, PaymentMethods, Transactions } from './resources.js';
+export type { ForOrderOptions, OrderCheckoutSession, StoredCheckoutSession } from './resources.js';
 export {
   CoolPayAbortError,
   CoolPayApiError,
