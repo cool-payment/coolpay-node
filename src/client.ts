@@ -32,7 +32,8 @@ export interface CoolPayOptions {
   timeoutMs?: number;
   /**
    * Retries after a network error, a timeout, 429, or 5xx. Default 2. Every request is safe to retry: GET
-   * requests read only, and every POST carries an `Idempotency-Key`.
+   * requests read only, and every POST carries an `Idempotency-Key`. A `Retry-After` up to 10 seconds is waited
+   * for; a longer one throws at once with `retryAfter` set.
    */
   maxRetries?: number;
   appInfo?: AppInfo;
@@ -79,8 +80,11 @@ const KEY_PATTERN = /^cp_(test|live)_sk_[A-Za-z0-9_-]+$/;
 const IDEMPOTENCY_KEY_PATTERN = /^[\x20-\x7e]{1,255}$/;
 const INITIAL_RETRY_DELAY_MS = 500;
 const MAX_RETRY_DELAY_MS = 8_000;
-/** A `Retry-After` longer than this is not waited for: the error is thrown with its `retryAfter`. */
-const MAX_RETRY_AFTER_SECONDS = 60;
+/**
+ * A `Retry-After` longer than this is not waited for: the error is thrown at once with its `retryAfter`, so a
+ * request (for example a checkout page) never hangs for minutes. Same limit as coolpay-php.
+ */
+export const MAX_RETRY_AFTER_SECONDS = 10;
 const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 
 function validateSecretKey(secretKey: unknown): asserts secretKey is string {

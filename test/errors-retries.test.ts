@@ -14,6 +14,7 @@ import {
   CoolPayServerError,
   CoolPayTimeoutError,
   CoolPayValidationError,
+  MAX_RETRY_AFTER_SECONDS,
 } from '../src/index.js';
 import { apiError, fetchFailed, json, mockFetch, SESSION, TEST_KEY } from './helpers.js';
 
@@ -198,13 +199,57 @@ describe('retries', () => {
     expect(calls).toHaveLength(3);
   });
 
-  it('does not block on a Retry-After longer than 60 seconds', async () => {
-    const { fetch, calls } = mockFetch([json(429, apiError(429, 'rate_limited', 'Later'), { 'retry-after': '3600' })]);
+  it('does not block on a Retry-After longer than 10 seconds', async () => {
+    expect(MAX_RETRY_AFTER_SECONDS).toBe(10);
+    for (const seconds of ['3600', '60', '11', '10.5']) {
+      const { fetch, calls } = mockFetch([json(429, apiError(429, 'rate_limited', 'Later'), { 'retry-after': seconds })]);
+      const coolpay = new CoolPay(TEST_KEY, { fetch });
+      const error = await coolpay.paymentMethods.list().catch((err: unknown) => err);
+      expect(error, seconds).toBeInstanceOf(CoolPayRateLimitError);
+      expect((error as CoolPayRateLimitError).retryAfter, seconds).toBe(Number(seconds));
+      expect(calls, seconds).toHaveLength(1);
+    }
+  });
+
+  it('throws a 5xx with a long Retry-After at once, with retryAfter set', async () => {
+    const { fetch, calls } = mockFetch([json(503, apiError(503, 'pjp_unavailable', 'Later'), { 'retry-after': '30' })]);
+    const coolpay = new CoolPay(TEST_KEY, { fetch });
+    const error = await coolpay.checkoutSessions.create(PARAMS).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(CoolPayServerError);
+    expect((error as CoolPayServerError).retryAfter).toBe(30);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('does not block on a long details.retryAfter either', async () => {
+    const { fetch, calls } = mockFetch([
+      json(429, apiError(429, 'rate_limited', 'Slow down', { details: { reason: 'ovo_resend_cooldown', retryAfter: 42 } })),
+    ]);
     const coolpay = new CoolPay(TEST_KEY, { fetch });
     const error = await coolpay.paymentMethods.list().catch((err: unknown) => err);
-    expect(error).toBeInstanceOf(CoolPayRateLimitError);
-    expect((error as CoolPayRateLimitError).retryAfter).toBe(3600);
+    expect((error as CoolPayRateLimitError).retryAfter).toBe(42);
     expect(calls).toHaveLength(1);
+  });
+
+  it('waits a Retry-After of exactly 10 seconds, then retries', async () => {
+    vi.useFakeTimers();
+    const { fetch, calls } = mockFetch([
+      json(503, apiError(503, 'pjp_unavailable', 'x'), { 'retry-after': '10' }),
+      json(200, { sandbox: true, items: [] }),
+    ]);
+    const coolpay = new CoolPay(TEST_KEY, { fetch });
+    const promise = coolpay.paymentMethods.list();
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(promise).resolves.toEqual({ sandbox: true, items: [] });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('a 5xx without Retry-After has retryAfter null', async () => {
+    const { fetch } = mockFetch([json(500, apiError(500, 'internal', 'Boom'))]);
+    const coolpay = new CoolPay(TEST_KEY, { fetch, maxRetries: 0 });
+    const error = await coolpay.paymentMethods.list().catch((err: unknown) => err);
+    expect((error as CoolPayServerError).retryAfter).toBeNull();
   });
 });
 

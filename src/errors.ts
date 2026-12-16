@@ -112,6 +112,13 @@ export class CoolPayServerError extends CoolPayApiError {
   static {
     this.prototype.name = 'CoolPayServerError';
   }
+  /** Seconds from `Retry-After`, when the API sent one. */
+  readonly retryAfter: number | null;
+
+  constructor(init: CoolPayApiErrorInit) {
+    super(init);
+    this.retryAfter = init.retryAfter ?? null;
+  }
 }
 
 /** The request never got an HTTP answer (DNS, TLS, connection reset, and so on). */

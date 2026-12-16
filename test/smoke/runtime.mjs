@@ -50,10 +50,11 @@ assert.equal(error.code, 'amount_mismatch');
 assert.equal(error.requestId, 'req_smoke');
 assert.equal(new Headers(calls[1].init.headers).get('idempotency-key'), 'k-1');
 assert.equal(new Headers(calls[2].init.headers).get('idempotency-key'), 'k-1');
-answers.push({ status: 429, body: { errorCode: 'rate_limited', message: 'Later' }, headers: { 'retry-after': '600' } });
+answers.push({ status: 429, body: { errorCode: 'rate_limited', message: 'Later' }, headers: { 'retry-after': '11' } });
 const limited = await coolpay.paymentMethods.list().catch((e) => e);
 assert.ok(limited instanceof CoolPayRateLimitError);
-assert.equal(limited.retryAfter, 600);
+assert.equal(limited.retryAfter, 11);
+assert.equal(calls.length, 4); // a Retry-After over 10 seconds is thrown at once, not waited for
 
 // Timeout and abort.
 answers.push('hang');
