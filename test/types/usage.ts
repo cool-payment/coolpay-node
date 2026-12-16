@@ -69,7 +69,27 @@ export function handle(rawBody: string, header: string | undefined, secret: stri
       const paidAt: string = event.paid_at;
       return `${event.status} ${paidAt}`;
     }
+    case 'withdrawal.completed': {
+      // @ts-expect-error a withdrawal has no merchant_ref
+      void event.merchant_ref;
+      const transferred: number = event.transfer_amount;
+      return `${event.reference} #${event.payment_number}: ${transferred}`;
+    }
+    default:
+      // An event this SDK version does not know yet: answer 200 and ignore it.
+      return 'ignored';
   }
+}
+
+export function handleBoth(rawBody: string, header: string | null, sandbox: string, live: string | undefined): string {
+  const secrets = [sandbox, live];
+  const event = CoolPay.webhooks.constructEvent(rawBody, header, secrets);
+  const mode: Mode | null = CoolPay.webhooks.verify(rawBody, header, secrets);
+  const flag: Mode | null = CoolPay.webhooks.eventMode(event);
+  const secretMode: Mode | null = CoolPay.webhooks.secretMode(sandbox);
+  // @ts-expect-error secrets are strings, not numbers
+  CoolPay.webhooks.constructEvent(rawBody, header, [1]);
+  return `${mode} ${flag} ${secretMode}`;
 }
 
 export function errors(err: unknown): number | null {

@@ -19,6 +19,7 @@ import {
   CoolPaySignatureError,
   buildCheckoutItems,
   type CoolPayEvent,
+  type PaymentEvent,
 } from '@coolpay-id/node';
 import { renderPage } from './page.ts';
 
@@ -133,7 +134,7 @@ function publicOrder(order: Order) {
   };
 }
 
-function handleEvent(event: CoolPayEvent): void {
+function handleEvent(event: PaymentEvent): void {
   // Process once per (reference, status): CoolPay may deliver the same callback again.
   const key = `${event.reference}:${event.status}`;
   if (processed.has(key)) return;
@@ -182,13 +183,14 @@ app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '10
     res.status(400).json({ error: 'invalid_body' });
     return;
   }
-  handleEvent(event);
+  // A withdrawal (live money only) has no order to update here.
+  if (event.event !== 'withdrawal.completed') handleEvent(event);
   logCallback({
     verified: true,
     httpStatus: 200,
     event: event.event,
     reference: event.reference,
-    merchantRef: event.merchant_ref,
+    merchantRef: event.event === 'withdrawal.completed' ? null : event.merchant_ref,
     status: event.status,
   });
   // Answer fast: callbacks of one merchant are delivered in order, a slow endpoint holds the others.

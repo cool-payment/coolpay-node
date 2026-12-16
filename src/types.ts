@@ -297,7 +297,7 @@ export interface PaymentMethodFees {
 // Callback events (webhooks)
 // ---------------------------------------------------------------------------------------------------------------
 
-export type CoolPayEventType = 'payment.succeeded' | 'payment.failed' | 'payment.expired';
+export type CoolPayEventType = 'payment.succeeded' | 'payment.failed' | 'payment.expired' | 'withdrawal.completed';
 
 /** Fields every payment callback carries, in the order CoolPay writes them. */
 export interface PaymentEventFields {
@@ -339,5 +339,46 @@ export interface PaymentExpiredEvent extends PaymentEventFields {
   paid_at: string | null;
 }
 
-/** The JSON body of a CoolPay callback. Narrow on `event`. */
-export type CoolPayEvent = PaymentSucceededEvent | PaymentFailedEvent | PaymentExpiredEvent;
+/** The callback of one bill: `payment.succeeded`, `payment.failed`, or `payment.expired`. */
+export type PaymentEvent = PaymentSucceededEvent | PaymentFailedEvent | PaymentExpiredEvent;
+
+/**
+ * A withdrawal of your balance was transferred to your bank account. Withdrawals move live money only, so this
+ * callback is signed with the LIVE callback secret and `sandbox` is always `false`, and it reaches the same callback
+ * URL as payment callbacks. It has no `merchant_ref`, `method`, or `total_paid`. Process it once per (`reference`,
+ * `payment_number`).
+ */
+export interface WithdrawalCompletedEvent {
+  event: 'withdrawal.completed';
+  /** The withdrawal reference, for example `WD-20261121-AB12CD`. */
+  reference: string;
+  merchant_code: string;
+  /** The withdrawal amount in whole rupiah. */
+  amount: number;
+  /** The withdrawal fee; 0 when CoolPay bears it (`fee_bearer` is `coolpay`). */
+  fee: number;
+  fee_bearer: 'merchant' | 'coolpay';
+  /** What was transferred to the bank account. */
+  transfer_amount: number;
+  /** For example `BCA`. */
+  bank_code: string;
+  /** The last four digits of the destination account. */
+  account_last4: string;
+  status: 'COMPLETED';
+  /** The transfer date on the bank statement (WIB), `YYYY-MM-DD`. */
+  transfer_date: string | null;
+  /** When CoolPay recorded the transfer. */
+  paid_at: string | null;
+  /**
+   * 1 for the first transfer. When CoolPay corrects a transfer and pays the withdrawal again, the same `reference`
+   * comes again with `payment_number` one higher.
+   */
+  payment_number: number;
+  sandbox: false;
+}
+
+/**
+ * The JSON body of a CoolPay callback. Narrow on `event`, and give your `switch` a `default` branch that answers
+ * 200 for events this SDK version does not know yet.
+ */
+export type CoolPayEvent = PaymentEvent | WithdrawalCompletedEvent;

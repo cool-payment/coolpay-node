@@ -15,6 +15,8 @@ import {
   type CallbackSecrets,
   type CoolPayEvent,
   type Mode,
+  type PaymentEvent,
+  type WithdrawalCompletedEvent,
 } from '../src/index.js';
 
 // Produced by coolpay-be's own `paymentCallbackBody` and `signCallback`
@@ -341,6 +343,51 @@ describe('the documented callback pattern', () => {
     expect(handle(BE_BODY, undefined, [BE_SECRET, LIVE_SECRET], 'sandbox')).toBe(401);
     // Without the other mode's secret a live callback is refused: the reason to configure both.
     expect(handle(LIVE_BODY, signCallback(LIVE_BODY, LIVE_SECRET), [BE_SECRET], 'sandbox')).toBe(401);
+  });
+});
+
+// coolpay-be withdrawalCompletedBody (src/modules/withdrawal/withdrawal-callback.ts), key for key, as in
+// docs/withdrawals.md. Signed with the LIVE callback secret.
+const WITHDRAWAL_BODY =
+  '{"event":"withdrawal.completed","reference":"WD-20261121-AB12CD","merchant_code":"MRC-1041277","amount":363144,' +
+  '"fee":2000,"fee_bearer":"merchant","transfer_amount":361144,"bank_code":"BCA","account_last4":"4821",' +
+  '"status":"COMPLETED","transfer_date":"2026-11-21","paid_at":"2026-11-21T08:12:00.000Z","payment_number":1,' +
+  '"sandbox":false}';
+
+describe('withdrawal.completed', () => {
+  it('is typed as a withdrawal, not as a payment event', () => {
+    const event = constructEvent(WITHDRAWAL_BODY, signCallback(WITHDRAWAL_BODY, LIVE_SECRET), [BE_SECRET, LIVE_SECRET]);
+    expect(event).toEqual(JSON.parse(WITHDRAWAL_BODY));
+    expect(event).not.toHaveProperty('merchant_ref');
+    expect(event).not.toHaveProperty('method');
+    expect(event).not.toHaveProperty('total_paid');
+    switch (event.event) {
+      case 'withdrawal.completed':
+        expectTypeOf(event).toEqualTypeOf<WithdrawalCompletedEvent>();
+        expectTypeOf(event.payment_number).toEqualTypeOf<number>();
+        expectTypeOf(event).not.toHaveProperty('merchant_ref');
+        expectTypeOf(event).not.toHaveProperty('method');
+        expect(event.payment_number).toBe(1);
+        break;
+      default:
+        expectTypeOf(event).toEqualTypeOf<PaymentEvent>();
+        throw new Error('narrowed to a payment event');
+    }
+  });
+
+  it('is a live callback: ignored by a sandbox shop that has the live secret, 401 for one that does not', () => {
+    const header = signCallback(WITHDRAWAL_BODY, LIVE_SECRET);
+    const event = constructEvent(WITHDRAWAL_BODY, header, [BE_SECRET, LIVE_SECRET]);
+    expect(verify(WITHDRAWAL_BODY, header, [BE_SECRET, LIVE_SECRET])).toBe('live');
+    expect(eventMode(event)).toBe('live');
+    expect(() => constructEvent(WITHDRAWAL_BODY, header, BE_SECRET)).toThrow(CoolPaySignatureError);
+  });
+
+  it('CoolPayEvent narrows on every known event', () => {
+    expectTypeOf<CoolPayEvent['event']>().toEqualTypeOf<
+      'payment.succeeded' | 'payment.failed' | 'payment.expired' | 'withdrawal.completed'
+    >();
+    expectTypeOf<Extract<CoolPayEvent, { event: 'payment.failed' }>['merchant_ref']>().toEqualTypeOf<string | null>();
   });
 });
 
