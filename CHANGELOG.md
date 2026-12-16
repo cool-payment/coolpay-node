@@ -9,14 +9,35 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
 - Klien `CoolPay` untuk Merchant API: `checkoutSessions.create` dan `retrieve`; `transactions.create`, `list`,
   `retrieve`, dan `close`; `paymentLinks.create` dan `retrieve`; `paymentMethods.list` dan `fees`.
+- `checkoutSessions.forOrder` dan `checkoutSessions.reusable`: satu sesi checkout per pesanan, dipakai lagi selama
+  nominal dan mode sama dan sisa waktunya minimal 20 menit, selain itu sesi baru dengan `Idempotency-Key`
+  `<awalan>-<ID pesanan>-<nominal>-<percobaan berikutnya>`.
 - Mode `sandbox` atau `live` dari awalan kunci (`cp_test_sk_`, `cp_live_sk_`); kunci lain ditolak tanpa
   menampilkan nilainya.
 - `Idempotency-Key` di setiap `POST` (UUID acak bila tidak diisi), retry untuk error jaringan, timeout, `429`, dan
-  `5xx` dengan backoff dan `Retry-After`, `timeoutMs` dan `AbortSignal` per panggilan.
-- Kelas error per status HTTP dengan `code`, `details`, `requestId`, dan `retryAfter`.
-- `CoolPay.webhooks.verifySignature`, `constructEvent`, dan `generateTestHeader` untuk callback bertanda tangan
-  HMAC-SHA256, sinkron di semua runtime, dengan tipe `CoolPayEvent`.
-- `buildCheckoutItems` untuk aturan jumlah item checkout.
+  `5xx` dengan backoff, `timeoutMs` dan `AbortSignal` per panggilan. `Retry-After` ditunggu paling lama 10 detik
+  (`MAX_RETRY_AFTER_SECONDS`); yang lebih lama langsung dilempar dengan `retryAfter`.
+- Kelas error per status HTTP dengan `code`, `details`, `requestId`, dan `retryAfter` (`409`, `429`, `5xx`).
+- Verifikasi callback: `constructEvent` menerima satu callback secret atau daftar secret (sandbox dan live), `verify`
+  memberi mode secret yang cocok, `secretMode` dan `eventMode` memberi mode sebuah secret dan sebuah callback, serta
+  `verifySignature` dan `generateTestHeader`. Semua secret diperiksa dengan perbandingan waktu konstan. HMAC memakai
+  `node:crypto` bila runtime menyediakannya dan JavaScript murni di runtime lain, sinkron di semua runtime.
+- Tipe `CoolPayEvent` untuk `payment.succeeded`, `payment.failed`, `payment.expired` (`PaymentEvent`), dan
+  `withdrawal.completed` (`WithdrawalCompletedEvent`).
+- `buildCheckoutItems` untuk aturan jumlah item checkout, dan `isLoopbackHost`.
 - Tipe TypeScript untuk setiap request dan response, diuji terhadap kontrak OpenAPI Merchant API 1.0.0.
 - Build ESM dan CommonJS tanpa dependensi runtime, untuk Node.js 18 atau lebih baru, Bun, Deno, dan edge runtime.
-- Contoh toko Express dengan uji end-to-end Playwright.
+- Contoh toko Express dengan uji end-to-end Playwright, dan contoh route Next.js dengan batas ukuran body 64 KB.
+
+### Keamanan
+
+- Callback sandbox dan live memakai satu URL dan satu antrean per merchant. README dan contoh memeriksa callback
+  dengan secret kedua mode (`COOLPAY_CALLBACK_SECRET` dan `COOLPAY_CALLBACK_SECRET_OTHER_MODE`), menjawab `401` hanya
+  bila tidak ada secret yang cocok, dan menjawab `200` tanpa menyentuh pesanan untuk callback mode lain atau callback
+  yang field `sandbox`-nya tidak sesuai dengan secret yang cocok. Pembayaran sandbox tidak bisa menandai pesanan live
+  lunas.
+- README dan contoh tidak memakai `Idempotency-Key` dari pesanan dan nominal saja, karena key itu memutar ulang sesi
+  yang sudah kedaluwarsa selama 24 jam.
+- `baseUrl` wajib `https`; `http` hanya diterima untuk `localhost`, `127.0.0.1`, dan `::1`.
+- ID dan referensi yang kosong, hanya `.` atau `..`, berisi `/`, `\`, atau karakter kontrol, atau lebih dari 200
+  karakter ditolak sebelum dikirim, supaya tidak memanggil rute lain.

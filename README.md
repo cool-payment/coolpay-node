@@ -8,7 +8,8 @@ biayanya, serta memverifikasi callback dari CoolPay.
 - Node.js 18 atau lebih baru, Bun, Deno, dan edge runtime yang punya `fetch`.
 - Paket ESM dan CommonJS, lengkap dengan tipe TypeScript untuk setiap request dan response.
 - Retry otomatis yang aman (selalu dengan `Idempotency-Key`), timeout, dan `AbortSignal` per panggilan.
-- Verifikasi signature callback dengan perbandingan waktu konstan.
+- Satu sesi checkout per pesanan yang dipakai lagi selama masih bisa dibayar (`checkoutSessions.forOrder`).
+- Verifikasi signature callback untuk sandbox dan live sekaligus, dengan perbandingan waktu konstan.
 
 > Kunci rahasia (`cp_test_sk_...` atau `cp_live_sk_...`) hanya boleh ada di server. Jangan pernah mengirimnya ke
 > browser atau aplikasi seluler. Browser hanya menerima `token` sesi checkout.
@@ -22,9 +23,13 @@ npm install @coolpay-id/node
 Simpan kunci di variabel lingkungan server, misalnya:
 
 ```bash
-COOLPAY_SECRET_KEY=cp_test_sk_...       # Dashboard > Integrasi > Sandbox
-COOLPAY_CALLBACK_SECRET=cp_test_whsec_... # rahasia callback, untuk verifikasi signature
+COOLPAY_SECRET_KEY=cp_test_sk_...                    # Dashboard > Integrasi > Sandbox
+COOLPAY_CALLBACK_SECRET=cp_test_whsec_...             # callback secret untuk mode kunci di atas
+COOLPAY_CALLBACK_SECRET_OTHER_MODE=cp_live_whsec_...  # opsional: callback secret mode yang lain
 ```
+
+Isi `COOLPAY_CALLBACK_SECRET_OTHER_MODE` bila Anda punya callback secret mode yang lain (live saat memakai kunci
+sandbox, sandbox saat memakai kunci live). Alasannya ada di bagian [Callback](#callback).
 
 ## Mulai cepat
 
@@ -43,21 +48,29 @@ const app = express();
 app.post('/api/orders/:id/checkout', express.json(), async (req, res) => {
   const order = await findOrder(req.params.id); // pesanan dari database Anda
 
-  const session = await coolpay.checkoutSessions.create(
+  // Sesi yang tersimpan di pesanan dipakai lagi selama nominal dan mode sama dan sisa waktunya minimal 20 menit.
+  // Selain itu dibuat sesi baru dengan key order-<nomor pesanan>-<nominal>-<percobaan berikutnya>.
+  const session = await coolpay.checkoutSessions.forOrder(
+    order.number,
     {
       merchant_ref: order.number,            // nomor pesanan Anda, 1 sampai 64 karakter
       amount: order.total,                   // rupiah bulat, termasuk ongkos kirim
       shipping_fee: order.shippingFee,
       items: buildCheckoutItems(order.lines, order.total, order.shippingFee, `Pesanan #${order.number}`),
       customer: { name: order.customerName, email: order.customerEmail },
+      expires_in: 3600,
     },
-    { idempotencyKey: `order-${order.number}-${order.total}` },
+    order.coolpaySession,                    // hasil forOrder sebelumnya untuk pesanan ini, atau null
   );
 
-  await saveSessionId(order, session.id);    // simpan untuk cek status nanti
+  if (!session.reused) await saveCoolpaySession(order, session); // simpan sebagai JSON di pesanan
   res.json({ token: session.token });        // hanya token yang dikirim ke browser
 });
 ```
+
+`expires_in` minimal 600 detik, tetapi virtual account butuh sisa waktu sesi minimal 10 menit dan QRIS 15 menit saat
+pelanggan memilih metode. Pakai nilai yang longgar, misalnya 3600. Penjelasan `forOrder` ada di bagian
+[Idempotensi dan retry](#idempotensi-dan-retry).
 
 ### 2. Browser membuka popup
 
@@ -87,10 +100,16 @@ Lihat bagian [Callback](#callback) di bawah.
 ## Callback
 
 CoolPay mengirim `POST` JSON ke URL callback akun Anda dengan header
-`X-CoolPay-Signature: sha256=<hex HMAC-SHA256 body mentah dengan rahasia callback>`.
+`X-CoolPay-Signature: sha256=<hex>` (HMAC-SHA256 dari body mentah dengan callback secret `cp_test_whsec_...` atau
+`cp_live_whsec_...`) dan `X-CoolPay-Event`.
 
 **Verifikasi selalu dari body mentah (raw body)**, persis byte yang dikirim CoolPay. Body yang sudah di-parse lalu
 diubah lagi menjadi JSON bisa berbeda satu byte saja dan signature-nya tidak cocok.
+
+Sandbox dan live memakai **satu** URL callback dan **satu** antrean berurutan per merchant. Callback yang Anda tolak
+diulang sampai sekitar satu jam dan menahan semua callback sesudahnya, termasuk callback live. Karena itu periksa
+tanda tangan dengan callback secret kedua mode, lalu abaikan (jawab `200`) callback dari mode yang tidak sedang Anda
+pakai.
 
 ### Express
 
@@ -100,26 +119,41 @@ Pakai `express.raw()` khusus di route callback, bukan `express.json()`:
 import express from 'express';
 import { CoolPay, CoolPaySignatureError } from '@coolpay-id/node';
 
-app.post('/coolpay/callback', express.raw({ type: 'application/json' }), async (req, res) => {
+const coolpay = new CoolPay(process.env.COOLPAY_SECRET_KEY!);
+// Callback secret kedua mode. Nilai kosong atau undefined dilewati, jadi yang belum diisi boleh kosong.
+const secrets = [process.env.COOLPAY_CALLBACK_SECRET, process.env.COOLPAY_CALLBACK_SECRET_OTHER_MODE];
+
+app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '64kb' }), async (req, res) => {
+  const signature = req.get('X-CoolPay-Signature');
   let event;
   try {
-    event = CoolPay.webhooks.constructEvent(
-      req.body,                              // Buffer dari express.raw
-      req.get('X-CoolPay-Signature'),
-      process.env.COOLPAY_CALLBACK_SECRET!,
-    );
+    event = CoolPay.webhooks.constructEvent(req.body, signature, secrets); // req.body: Buffer dari express.raw
   } catch (err) {
     if (err instanceof CoolPaySignatureError) return res.status(401).json({ error: 'invalid_signature' });
-    throw err;
+    throw err; // misalnya TypeError karena callback secret belum diisi: jawaban 500, diulang CoolPay
+  }
+
+  // Mode callback = mode secret yang cocok ('sandbox' atau 'live'). Callback mode lain, atau yang field sandbox-nya
+  // tidak sesuai dengan secret itu, dicatat lalu dijawab 200 tanpa menyentuh pesanan.
+  const mode = CoolPay.webhooks.verify(req.body, signature, secrets);
+  if (mode !== coolpay.mode || CoolPay.webhooks.eventMode(event) !== mode) {
+    console.info(`CoolPay: callback ${event.reference} dari mode lain diabaikan.`);
+    return res.status(200).json({ received: true, ignored: 'other_mode' });
   }
 
   switch (event.event) {
-    case 'payment.succeeded':
-      await markOrderPaid(event.merchant_ref, event.reference, event.paid_at);
+    case 'payment.succeeded': // status PAID
+      await markOrderPaid(event.merchant_ref, event.reference, event.amount); // pesanan tidak dikenal: catat saja
       break;
-    case 'payment.failed':
-    case 'payment.expired':
-      await noteUnpaid(event.merchant_ref, event.reference); // pesanan tetap belum dibayar
+    case 'payment.failed':    // status FAILED
+    case 'payment.expired':   // status EXPIRED
+      await markUnpaidUnlessAlreadyPaid(event.merchant_ref, event.reference);
+      break;
+    case 'withdrawal.completed': // penarikan saldo sudah ditransfer (hanya live)
+      await noteWithdrawal(event.reference, event.payment_number, event.transfer_amount);
+      break;
+    default:
+      // Event yang belum dikenal versi SDK ini: catat, lalu jawab 200 supaya antrean tidak tertahan.
       break;
   }
   res.status(200).json({ received: true });
@@ -131,28 +165,84 @@ callback.
 
 ### Next.js (App Router)
 
+`req.text()` membaca body sebesar apa pun. Batasi ukurannya dulu: callback CoolPay hanya beberapa ratus byte.
+
 ```ts
 // app/api/coolpay/callback/route.ts
-import { CoolPay, CoolPaySignatureError } from '@coolpay-id/node';
+import { CoolPay, CoolPaySignatureError, type CoolPayEvent } from '@coolpay-id/node';
+
+export const runtime = 'nodejs';
+const coolpay = new CoolPay(process.env.COOLPAY_SECRET_KEY!);
+const secrets = [process.env.COOLPAY_CALLBACK_SECRET, process.env.COOLPAY_CALLBACK_SECRET_OTHER_MODE];
+const MAX_BODY_BYTES = 64 * 1024;
+
+/** Body mentah, atau null bila lebih dari limit byte. Tidak pernah membaca lebih dari limit ditambah satu potong. */
+async function readBody(req: Request, limit: number): Promise<Uint8Array | null> {
+  const declared = Number(req.headers.get('content-length') ?? 0);
+  if (declared > limit) return null;
+  if (!req.body) return new Uint8Array();
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
 
 export async function POST(req: Request) {
-  const rawBody = await req.text(); // body mentah, sebelum JSON.parse
+  const rawBody = await readBody(req, MAX_BODY_BYTES);
+  if (rawBody === null) return Response.json({ error: 'payload_too_large' }, { status: 413 });
+
+  const signature = req.headers.get('x-coolpay-signature');
+  let event: CoolPayEvent;
   try {
-    const event = CoolPay.webhooks.constructEvent(
-      rawBody,
-      req.headers.get('x-coolpay-signature'),
-      process.env.COOLPAY_CALLBACK_SECRET!,
-    );
-    if (event.event === 'payment.succeeded') await markOrderPaid(event);
-    return Response.json({ received: true });
+    event = CoolPay.webhooks.constructEvent(rawBody, signature, secrets);
   } catch (err) {
     if (err instanceof CoolPaySignatureError) return Response.json({ error: 'invalid_signature' }, { status: 401 });
     throw err;
   }
+  const mode = CoolPay.webhooks.verify(rawBody, signature, secrets);
+  if (mode !== coolpay.mode || CoolPay.webhooks.eventMode(event) !== mode) {
+    return Response.json({ received: true, ignored: 'other_mode' }); // catat, jangan sentuh pesanan
+  }
+  if (event.event === 'payment.succeeded') await markOrderPaid(event);
+  return Response.json({ received: true });
 }
 ```
 
-Hanya perlu jawaban `true` atau `false`? Pakai `CoolPay.webhooks.verifySignature(rawBody, header, secret)`.
+Contoh lengkap dengan semua event ada di `examples/nextjs-route.ts`.
+
+### Fungsi verifikasi
+
+- `constructEvent(rawBody, header, secrets)` menerima satu secret (string) atau daftar secret. Nilai kosong, `null`,
+  dan `undefined` di daftar dilewati. Bila tidak ada secret yang tersisa, dilempar `TypeError` (kesalahan
+  konfigurasi, jawab `5xx`, bukan `401`). Signature yang hilang, salah format, atau tidak cocok dengan secret mana
+  pun menghasilkan `CoolPaySignatureError` (`reason`: `missing_header`, `malformed_header`, `mismatch`). Body yang
+  sah wajib punya `event`, `reference`, dan `status` berupa string.
+- `verify(rawBody, header, secrets)` mengembalikan mode secret yang cocok (`'sandbox'` atau `'live'`), atau `null`.
+  Setiap secret harus diawali `cp_test_whsec_` atau `cp_live_whsec_`, selain itu `TypeError`.
+- `secretMode(secret)` dan `eventMode(event)` memberi mode sebuah secret dan sebuah callback (`eventMode` membaca
+  field `sandbox`: `true` berarti `'sandbox'`, `false` berarti `'live'`, selain itu `null`).
+- Semua secret selalu diperiksa, masing-masing dengan perbandingan waktu konstan, juga setelah ada yang cocok.
+- Hanya perlu jawaban `true` atau `false` untuk satu secret? Pakai `verifySignature(rawBody, header, secret)`.
+
+Semua fungsi ini juga tersedia sebagai `CoolPay.webhooks.*`. HMAC dihitung dengan `node:crypto` bila runtime
+menyediakannya secara sinkron (Node.js 20.16+ dan 22.3+, Bun, Deno), dan dengan implementasi JavaScript murni di
+runtime lain (Node.js 18, edge runtime). Hasilnya sama persis dan semua fungsi tetap sinkron.
 
 ### Isi callback
 
@@ -172,29 +262,63 @@ Hanya perlu jawaban `true` atau `false`? Pakai `CoolPay.webhooks.verifySignature
 }
 ```
 
-`event` bernilai `payment.succeeded` (`PAID`), `payment.failed` (`FAILED`), atau `payment.expired` (`EXPIRED`). Tipe
-`CoolPayEvent` menyempit sesuai `event`. Pembayaran dari link pembayaran menambahkan `payment_link_id` dan
+`event` bernilai `payment.succeeded` (`PAID`), `payment.failed` (`FAILED`), `payment.expired` (`EXPIRED`), atau
+`withdrawal.completed` (`COMPLETED`). Pembayaran dari link pembayaran menambahkan `payment_link_id` dan
 `payment_link_code`; pembayaran ke kode pembayaran terbuka menambahkan `payment_type: "open"` dan `parent_reference`.
+
+`withdrawal.completed` dikirim saat penarikan saldo Anda sudah ditransfer ke rekening:
+
+```json
+{
+  "event": "withdrawal.completed",
+  "reference": "WD-20261121-AB12CD",
+  "merchant_code": "MRC-1041277",
+  "amount": 363144,
+  "fee": 2000,
+  "fee_bearer": "merchant",
+  "transfer_amount": 361144,
+  "bank_code": "BCA",
+  "account_last4": "4821",
+  "status": "COMPLETED",
+  "transfer_date": "2026-11-21",
+  "paid_at": "2026-11-21T08:12:00.000Z",
+  "payment_number": 1,
+  "sandbox": false
+}
+```
+
+Penarikan hanya ada untuk uang sungguhan, jadi callback ini selalu ditandatangani dengan callback secret **live**
+(`sandbox` selalu `false`) dan dikirim ke URL callback yang sama. Isinya tidak punya `merchant_ref`, `method`, dan
+`total_paid`. Proses sekali per pasangan (`reference`, `payment_number`): `payment_number` naik satu bila penarikan
+yang sama dibayar lagi setelah koreksi.
+
+Tipe `CoolPayEvent` menyempit sesuai `event`: `PaymentEvent` untuk tiga event pembayaran dan
+`WithdrawalCompletedEvent` untuk penarikan. Beri `switch` Anda cabang `default` yang menjawab `200`, karena CoolPay
+bisa menambah event baru.
 
 ### Aturan memproses callback
 
-- Signature tidak valid: jawab `401` dan jangan ubah apa pun.
-- Cocokkan `merchant_ref` dan `amount` dengan pesanan Anda sebelum menandai lunas.
+- Tidak ada callback secret yang cocok: jawab `401` dan jangan ubah apa pun. Pasang callback secret kedua mode supaya
+  callback sandbox tidak ditolak `401` saat toko berjalan live (dan sebaliknya).
+- Callback yang sah tetapi tidak bisa diterapkan: catat, lalu jawab `200`. Termasuk callback mode lain, callback yang
+  field `sandbox`-nya tidak sesuai dengan secret yang cocok, `merchant_code` lain, `merchant_ref` yang tidak dikenal,
+  pesanan yang tidak menunggu pembayaran, dan event yang belum dikenal. Jawab `5xx` hanya untuk gangguan sementara di
+  server Anda yang memang ingin diulang CoolPay.
+- Cocokkan `merchant_ref` dan `amount` (bukan `total_paid`) dengan pesanan Anda sebelum menandai lunas.
 - Proses sekali per pasangan (`reference`, `status`). Callback yang sama bisa datang lebih dari sekali.
 - Setelah `payment.succeeded` untuk satu pesanan, abaikan `payment.failed` atau `payment.expired` yang datang
   kemudian. Pembayaran yang terlambat tetap menang, dan callback lama bisa tiba setelah yang baru.
 - Satu sesi checkout bisa punya beberapa tagihan (pelanggan ganti metode), masing-masing dengan `reference` sendiri.
   `PAID` kedua untuk pesanan yang sudah lunas adalah pembayaran ganda: tandai untuk dikembalikan secara manual.
-- `merchant_ref` yang tidak dikenal: catat, lalu jawab `200`.
 - Jawab `2xx` secepatnya. Callback satu merchant dikirim berurutan, jadi endpoint yang lambat atau gagal menahan
   callback Anda yang lain sampai sekitar satu jam.
 
 ## Cek status (cadangan saat callback terlambat)
 
 ```ts
-const session = await coolpay.checkoutSessions.retrieve(sessionId);
+const session = await coolpay.checkoutSessions.retrieve(order.coolpaySession.id);
 if (session.status === 'completed' && session.payment?.status === 'PAID') {
-  await markOrderPaid(session.merchant_ref, session.payment.reference, session.payment.paid_at);
+  await markOrderPaid(session.merchant_ref, session.payment.reference, session.payment.amount);
 }
 ```
 
@@ -204,27 +328,54 @@ per sesi.
 
 ## Idempotensi dan retry
 
-Setiap `POST` mengirim header `Idempotency-Key`. Kirim key yang **tetap untuk satu pesanan dan satu nominal**,
-misalnya `order-123-50000`:
+Setiap `POST` mengirim header `Idempotency-Key`. CoolPay menyimpan jawaban untuk sebuah key selama **24 jam** dan
+memutarnya ulang untuk permintaan berikutnya dengan key yang sama. Karena itu:
+
+- Simpan `id`, `token`, `amount`, `mode`, `expires_at`, dan nomor percobaan sesi di pesanan. Pakai lagi sesi itu
+  selama nominal dan mode sama dan sisa waktunya minimal 20 menit (QRIS butuh 15 menit).
+- Bila tidak bisa dipakai lagi, buat sesi baru dengan key baru berisi nomor percobaan:
+  `<awalan>-<ID pesanan>-<nominal>-<percobaan>`, misalnya `order-123-254500-2`, lalu simpan nomor percobaannya.
+- Jangan membentuk key hanya dari pesanan dan nominal (`order-123-254500`): setelah sesi pertama kedaluwarsa, key itu
+  tetap mengembalikan sesi lama yang sudah kedaluwarsa sampai 24 jam.
+
+`checkoutSessions.forOrder(orderId, params, stored, options)` menjalankan aturan ini untuk Anda:
 
 ```ts
-await coolpay.checkoutSessions.create(params, { idempotencyKey: `order-${order.number}-${order.total}` });
+const session = await coolpay.checkoutSessions.forOrder(order.number, params, order.coolpaySession, {
+  keyPrefix: 'toko-saya', // bawaan 'order'
+});
+// { id, token, amount, mode, expires_at, attempt, reused }
+order.coolpaySession = session; // simpan sebagai JSON, berikan lagi sebagai stored lain kali
 ```
 
-Dengan begitu klik ganda, tab ganda, atau retry menghasilkan sesi dan `token` yang sama selama 24 jam. Jika Anda tidak
-mengirim key, SDK membuat UUID acak. UUID itu hanya melindungi retry otomatis SDK untuk satu panggilan tersebut,
-bukan klik ganda pelanggan. Key yang sama dengan body berbeda ditolak `422 validation`, jadi masukkan nominal ke dalam
-key bila nominal pesanan bisa berubah.
+- `stored` adalah hasil `forOrder` sebelumnya untuk pesanan itu, atau `null`. Data yang tidak lengkap atau salah
+  bentuk dianggap tidak ada sesi (nomor percobaannya tetap dihitung bila berupa bilangan bulat positif).
+- Sesi dipakai lagi (`reused: true`, tanpa memanggil CoolPay) bila nominal dan mode sama dan sisa waktunya minimal
+  `CheckoutSessions.MIN_REMAINING_SECONDS` (1200 detik). Selain itu dibuat sesi baru dengan key
+  `<keyPrefix>-<orderId>-<amount>-<attempt>`, `attempt` satu lebih tinggi dari yang tersimpan.
+- `orderId` dan `keyPrefix` berupa ASCII yang bisa dicetak tanpa spasi (1 sampai 120 dan 1 sampai 60 karakter), dan
+  `params.amount` bilangan bulat positif; selain itu `TypeError` sebelum ada permintaan.
+- `checkoutSessions.reusable(stored, amount)` menjawab pertanyaan yang sama tanpa permintaan.
+
+Untuk `POST` lain, pakai pola yang sama: key berisi nomor percobaan yang Anda naikkan untuk tagihan baru.
+
+- Tanpa key, SDK membuat UUID acak. UUID itu hanya melindungi retry otomatis SDK untuk satu panggilan tersebut, bukan
+  klik ganda pelanggan.
+- Key yang sama dengan body yang sama mengembalikan jawaban pertama (sesi yang sama, token yang sama) selama 24 jam,
+  walaupun sesi itu sudah kedaluwarsa.
+- Key yang sama dengan body berbeda ditolak `422 validation`. Bila nominal pesanan berubah, pakai key baru (`forOrder`
+  memasukkan nominal ke key).
+- Jika Anda menerima `CoolPayConflictError` (`409`) karena key yang sama masih diproses, ulangi panggilan yang sama
+  dengan key yang **sama** setelah `retryAfter` detik. Anda akan menerima hasil permintaan pertama, bukan sesi kedua.
+- Key: 1 sampai 255 karakter ASCII yang bisa dicetak, tanpa spasi di awal atau akhir.
 
 Retry otomatis (bawaan 2 kali, atur dengan `maxRetries`) hanya terjadi untuk:
 
 - error jaringan dan timeout,
-- `429` (menunggu sesuai `Retry-After`, paling lama 60 detik; lebih dari itu error langsung dilempar),
-- `5xx`,
+- `429` dan `5xx`: SDK menunggu sesuai `Retry-After` bila paling lama 10 detik (`MAX_RETRY_AFTER_SECONDS`); bila lebih
+  lama, SDK tidak menunggu dan error langsung dilempar dengan `retryAfter`,
 
-dan hanya untuk `GET` atau `POST` yang membawa `Idempotency-Key`. Selain itu tidak pernah di-retry. Jika Anda
-menerima `CoolPayConflictError` (`409`) karena key yang sama masih diproses, ulangi panggilan yang sama dengan key yang
-sama setelah `retryAfter` detik.
+dan hanya untuk `GET` atau `POST` yang membawa `Idempotency-Key`. Selain itu tidak pernah di-retry.
 
 ## Error
 
@@ -240,7 +391,7 @@ Semua error dari panggilan API adalah turunan `CoolPayError`.
 | `CoolPayGoneError` | `410`, misalnya `checkout_session_closed` |
 | `CoolPayValidationError` | `422`: `validation`, `amount_mismatch`, `payment_method_unavailable`, dan sejenisnya |
 | `CoolPayRateLimitError` | `429`, dengan `retryAfter` (detik) |
-| `CoolPayServerError` | `5xx` |
+| `CoolPayServerError` | `5xx`, dengan `retryAfter` bila ada |
 | `CoolPayConnectionError` | Tidak ada jawaban HTTP (DNS, koneksi putus) |
 | `CoolPayTimeoutError` | Turunan `CoolPayConnectionError`: tidak ada jawaban dalam `timeoutMs` |
 | `CoolPayAbortError` | Panggilan dibatalkan lewat `signal` Anda |
@@ -263,6 +414,10 @@ try {
 
 Bercabanglah berdasarkan `code`, bukan `message`. Kunci rahasia tidak pernah muncul di pesan error, `toString`,
 `JSON.stringify`, maupun `util.inspect`.
+
+Kesalahan pemakaian di kode Anda dilempar sebagai `TypeError` sebelum ada permintaan: kunci yang salah format, opsi
+yang tidak valid, dan ID atau referensi yang kosong, berisi `/`, `\`, atau karakter kontrol, lebih dari 200
+karakter, atau hanya `.` atau `..` (supaya tidak memanggil rute lain).
 
 ## Aturan item pesanan
 
@@ -290,7 +445,7 @@ buildCheckoutItems(
 // Tagihan langsung (halaman bayar Anda sendiri menampilkan instructions)
 const trx = await coolpay.transactions.create(
   { method: 'va_bca', merchant_ref: 'INV-1', amount: 50000 },
-  { idempotencyKey: 'INV-1-50000' },
+  { idempotencyKey: 'INV-1-50000-1' }, // naikkan angka terakhir untuk tagihan baru
 );
 trx.instructions?.pay_code; // nomor virtual account
 
@@ -314,7 +469,7 @@ Semua nominal dalam rupiah bulat, nama field memakai snake_case seperti di API, 
 
 ```ts
 const coolpay = new CoolPay(process.env.COOLPAY_SECRET_KEY!, {
-  baseUrl: 'https://api.coolpay.id', // bawaan; ganti untuk server uji Anda
+  baseUrl: 'https://api.coolpay.id', // bawaan; wajib https
   timeoutMs: 30_000,                  // per percobaan, bawaan 30 detik
   maxRetries: 2,                      // bawaan 2
   appInfo: { name: 'toko-saya', version: '1.4.0', url: 'https://toko-saya.example' }, // masuk ke User-Agent
@@ -332,12 +487,18 @@ await coolpay.checkoutSessions.retrieve(id, { signal: AbortSignal.timeout(5_000)
 
 Konstruktor menolak kunci yang bukan `cp_test_sk_` atau `cp_live_sk_`, termasuk rahasia callback yang tertukar.
 
+`baseUrl` wajib `https`, karena kunci rahasia ikut di setiap permintaan. `http` hanya diterima untuk `localhost`,
+`127.0.0.1`, dan `::1` (server CoolPay di mesin yang sama). Pakai aturan yang sama untuk alamat skrip popup bila Anda
+mengubahnya; `isLoopbackHost(host)` dari paket ini membantu memeriksanya.
+
 ## Pengujian di sandbox
 
 - Pakai kunci sandbox `cp_test_sk_...`. Sandbox dan live memakai base URL yang sama; mode ditentukan oleh kunci.
 - Tagihan uji tidak bisa dibayar dari aplikasi bank. Bayar lewat Dashboard > Integrasi > Sandbox >
   **Simulator pembayaran**: masukkan nomor VA (atau isi QR), tekan Cari, lalu Bayar. Callback dikirim ke server Anda
   seperti pembayaran sungguhan.
+- Mode uji punya batas 20 aksi per menit per usaha (membuat sesi, transaksi, dan link, memilih metode di popup,
+  simulasi bayar).
 - Untuk tes otomatis tanpa jaringan, arahkan `baseUrl` ke server uji Anda atau berikan `fetch` tiruan. Untuk menguji
   handler callback Anda sendiri, buat header yang sah dengan
   `generateTestHeader(rawBody, secret)` dari paket ini.
@@ -347,9 +508,11 @@ Konstruktor menolak kunci yang bukan `cp_test_sk_` atau `cp_live_sk_`, termasuk 
 ### Contoh toko dan uji end-to-end
 
 `examples/express-demo` adalah toko satu halaman "Toko Uji Node" (satu produk Rp 50.000) yang memakai SDK ini dari
-awal sampai akhir: tombol Bayar, popup, callback dengan verifikasi raw body, dan status pesanan yang hanya berubah
-menjadi Lunas dari server. Uji Playwright di folder yang sama membayar pesanan itu lewat popup dan Simulator
-pembayaran di dashboard.
+awal sampai akhir: tombol Bayar, sesi yang dipakai lagi per pesanan (`forOrder`), popup, callback dengan verifikasi
+raw body untuk kedua mode, dan status pesanan yang hanya berubah menjadi Lunas dari server. Uji Playwright di folder
+yang sama membayar pesanan itu lewat popup dan Simulator pembayaran di dashboard, lalu memeriksa bahwa callback palsu
+dijawab `401` dan callback sah yang tidak boleh menyentuh pesanan (mode lain, field `sandbox` yang tidak sesuai,
+pesanan tidak dikenal, `merchant_code` lain) dijawab `200` tanpa mengubah pesanan.
 
 ```bash
 npm run build                      # di root repo, karena contoh memakai paket ini dari folder lokal
@@ -359,10 +522,18 @@ COOLPAY_ENV_FILE=/path/ke/merchant.env npm start         # http://localhost:8085
 COOLPAY_ENV_FILE=/path/ke/merchant.env npm run test:e2e  # Playwright, Chromium headless
 ```
 
-`COOLPAY_ENV_FILE` berisi baris `KEY=VALUE`: `COOLPAY_SECRET_KEY`, `COOLPAY_CALLBACK_SECRET`, `COOLPAY_API_BASE`
-(opsional), `COOLPAY_JS_BASE`, serta untuk uji end-to-end `COOLPAY_DEV_API`, `COOLPAY_DEV_ORIGIN`,
-`COOLPAY_DASHBOARD_EMAIL`, dan `COOLPAY_DASHBOARD_PASSWORD`. URL callback akun harus
-`http://localhost:8085/coolpay/callback`.
+`COOLPAY_ENV_FILE` berisi baris `KEY=VALUE`:
+
+- `COOLPAY_SECRET_KEY`, `COOLPAY_CALLBACK_SECRET` (callback secret mode kunci itu), `COOLPAY_API_BASE` (opsional),
+  dan `COOLPAY_JS_BASE` (wajib `https`, kecuali `localhost`, `127.0.0.1`, dan `::1`).
+- Opsional `COOLPAY_CALLBACK_SECRET_OTHER_MODE` (callback secret mode yang lain) dan `COOLPAY_MERCHANT_CODE` (callback
+  untuk kode merchant lain diabaikan dengan `200`).
+- Untuk uji end-to-end: `COOLPAY_DEV_API`, `COOLPAY_DEV_ORIGIN`, `COOLPAY_DASHBOARD_EMAIL`, dan
+  `COOLPAY_DASHBOARD_PASSWORD`. Bila `COOLPAY_CALLBACK_SECRET_OTHER_MODE` tidak diisi, server yang dijalankan
+  Playwright memakai secret live buatan khusus uji (`e2e/env.ts`). Server yang Anda jalankan sendiri harus memakai
+  nilai yang sama, atau uji mode lain gagal.
+
+URL callback akun harus `http://localhost:8085/coolpay/callback`.
 
 ## Pengembangan
 
