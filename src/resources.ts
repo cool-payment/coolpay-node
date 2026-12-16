@@ -15,12 +15,31 @@ import type {
   TransactionListParams,
 } from './types.js';
 
-/** Encodes one path segment; an empty id would silently hit another route, so it is refused. */
+const MAX_SEGMENT_LENGTH = 200;
+// A slash or backslash would start another path segment, and control characters have no place in an id.
+const UNSAFE_SEGMENT = /[/\\\p{Cc}]/u;
+
+/**
+ * Encodes one path parameter. Refuses values that could change which route is called: empty, `.` or `..` (URL
+ * normalisation removes them, so `transactions.retrieve('.')` would read the list route), a slash or backslash,
+ * control characters, and values over 200 characters.
+ */
 function segment(value: string, name: string): string {
   if (typeof value !== 'string' || value.length === 0) {
     throw new TypeError(`CoolPay: ${name} must be a non-empty string.`);
   }
-  return encodeURIComponent(value);
+  if (value === '.' || value === '..' || value.length > MAX_SEGMENT_LENGTH || UNSAFE_SEGMENT.test(value)) {
+    throw new TypeError(
+      `CoolPay: ${name} is not a valid CoolPay identifier: no "/", "\\", control characters, "." or "..", ` +
+        `at most ${MAX_SEGMENT_LENGTH} characters.`,
+    );
+  }
+  try {
+    return encodeURIComponent(value);
+  } catch {
+    // A lone UTF-16 surrogate cannot be percent-encoded.
+    throw new TypeError(`CoolPay: ${name} is not a valid CoolPay identifier: it is not well-formed text.`);
+  }
 }
 
 function params<T extends object>(value: T, name: string): T {

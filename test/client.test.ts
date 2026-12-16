@@ -173,20 +173,59 @@ describe('request building', () => {
   });
 
   it('encodes path segments and refuses empty ids', async () => {
-    const { fetch, calls } = mockFetch([json(200, {}), json(200, {}), json(200, {})]);
+    const { fetch, calls } = mockFetch([json(200, {}), json(200, {}), json(200, {}), json(200, {})]);
     const coolpay = new CoolPay(TEST_KEY, { fetch });
-    await coolpay.transactions.retrieve('TEST/0007?x=1');
+    await coolpay.transactions.retrieve('TEST-0007?x=1');
     await coolpay.transactions.close('TEST 9');
     await coolpay.paymentLinks.retrieve('lnk#1');
+    await coolpay.checkoutSessions.retrieve('...%2e%2E.');
     expect(calls.map((c) => `${c.method} ${c.url.pathname}${c.url.search}`)).toEqual([
-      'GET /v1/transactions/TEST%2F0007%3Fx%3D1',
+      'GET /v1/transactions/TEST-0007%3Fx%3D1',
       'POST /v1/transactions/TEST%209/close',
       'GET /v1/payment-links/lnk%231',
+      'GET /v1/checkout/sessions/...%252e%252E.',
     ]);
     expect(calls[1]!.headers['idempotency-key']).toMatch(UUID);
     expect(calls[1]!.body).toBeUndefined();
     await expect(coolpay.transactions.retrieve('')).rejects.toThrow(/reference/);
     await expect(coolpay.checkoutSessions.retrieve(undefined as unknown as string)).rejects.toThrow(/id/);
+  });
+
+  it.each([
+    ['.', '.'],
+    ['..', '..'],
+    ['a slash', 'TEST/0007'],
+    ['a leading slash', '/v1/transactions'],
+    ['a backslash', 'TEST\\0007'],
+    ['a dot segment with a slash', '../payment-links'],
+    ['a newline', 'TEST-1\n'],
+    ['a NUL byte', 'TEST\u00001'],
+    ['DEL', 'TEST\u007f'],
+    ['a C1 control character', 'TEST\u0085'],
+    ['201 characters', 'x'.repeat(201)],
+    ['a lone surrogate', 'TEST-\ud800'],
+  ])('refuses %s as a path parameter before any request', async (_label, value) => {
+    const { fetch, calls } = mockFetch([]);
+    const coolpay = new CoolPay(TEST_KEY, { fetch });
+    const attempts = [
+      coolpay.transactions.retrieve(value),
+      coolpay.transactions.close(value),
+      coolpay.checkoutSessions.retrieve(value),
+      coolpay.paymentLinks.retrieve(value),
+    ];
+    for (const attempt of attempts) {
+      const error = await attempt.catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(TypeError);
+      expect((error as Error).message).toMatch(/not a valid CoolPay identifier/);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('accepts an id of exactly 200 characters', async () => {
+    const { fetch, calls } = mockFetch([json(200, {})]);
+    const coolpay = new CoolPay(TEST_KEY, { fetch });
+    await coolpay.transactions.retrieve('x'.repeat(200));
+    expect(calls[0]!.url.pathname).toBe(`/v1/transactions/${'x'.repeat(200)}`);
   });
 
   it('serialises query parameters and skips undefined ones', async () => {
