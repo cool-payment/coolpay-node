@@ -1,10 +1,12 @@
 // Toko Uji Node: a one-page shop paid with the CoolPay popup.
 //
 //   1. The browser asks this server for a checkout session (POST /api/orders/:id/checkout).
-//   2. The server creates it with the secret key and a stable Idempotency-Key per order, and returns the token.
+//   2. The server reuses the order's stored session while at least 20 minutes remain, otherwise creates a new one
+//      (checkoutSessions.forOrder, with the next attempt number in the Idempotency-Key), and returns the token.
 //   3. The browser opens the popup with CoolPay.pay(token).
-//   4. CoolPay calls POST /coolpay/callback; the server verifies the signature on the RAW body and marks the
-//      order paid. When no callback arrived yet, GET /api/orders/:id falls back to checkoutSessions.retrieve.
+//   4. CoolPay calls POST /coolpay/callback; the server verifies the signature on the RAW body against the callback
+//      secrets of both modes, ignores (200) callbacks that must not touch an order, and marks the order paid. When
+//      no callback arrived yet, GET /api/orders/:id falls back to checkoutSessions.retrieve.
 //   5. The page polls GET /api/orders/:id and shows "Lunas" only from that server status.
 //
 // Orders live in memory: restart the server and they are gone. Run with Node.js 22.18 or later (type stripping).
@@ -18,7 +20,10 @@ import {
   CoolPayApiError,
   CoolPaySignatureError,
   buildCheckoutItems,
+  isLoopbackHost,
   type CoolPayEvent,
+  type Mode,
+  type OrderCheckoutSession,
   type PaymentEvent,
 } from '@coolpay-id/node';
 import { renderPage } from './page.ts';
@@ -43,15 +48,42 @@ function required(name: string): string {
 }
 
 const PORT = Number(process.env.PORT ?? 8085);
-const CALLBACK_SECRET = required('COOLPAY_CALLBACK_SECRET');
-const JS_BASE = process.env.COOLPAY_JS_BASE ?? 'https://coolpay.id';
-const POPUP_SCRIPT = JS_BASE.endsWith('.js') ? JS_BASE : `${JS_BASE.replace(/\/+$/, '')}/v1/coolpay.js`;
 
 const coolpay = new CoolPay(required('COOLPAY_SECRET_KEY'), {
   // Local testing: point the SDK at the dev API. Production leaves baseUrl out (https://api.coolpay.id).
   ...(process.env.COOLPAY_API_BASE ? { baseUrl: process.env.COOLPAY_API_BASE } : {}),
   appInfo: { name: 'Toko-Uji-Node', version: '1.0.0' },
 });
+
+// Callback secrets: the one of the key's mode, and optionally the other mode's. Sandbox and live callbacks share one
+// callback URL and one ordered queue, so without the other secret a callback of the other mode is refused 401 and
+// holds every later callback for about an hour.
+const CALLBACK_SECRETS = [required('COOLPAY_CALLBACK_SECRET'), process.env.COOLPAY_CALLBACK_SECRET_OTHER_MODE ?? ''];
+for (const [name, secret] of [
+  ['COOLPAY_CALLBACK_SECRET', CALLBACK_SECRETS[0]!],
+  ['COOLPAY_CALLBACK_SECRET_OTHER_MODE', CALLBACK_SECRETS[1]!],
+] as const) {
+  if (secret === '') continue;
+  const mode = CoolPay.webhooks.secretMode(secret);
+  if (mode === null) throw new Error(`${name} must start with cp_test_whsec_ or cp_live_whsec_.`);
+  const expected = name === 'COOLPAY_CALLBACK_SECRET' ? coolpay.mode : coolpay.mode === 'live' ? 'sandbox' : 'live';
+  if (mode !== expected) console.warn(`[config] ${name} is a ${mode} secret; expected the ${expected} one.`);
+}
+if (CALLBACK_SECRETS[1] === '') {
+  console.warn('[config] COOLPAY_CALLBACK_SECRET_OTHER_MODE is not set: callbacks of the other mode get 401.');
+}
+/** Optional: callbacks for another merchant code are ignored (200). */
+const MERCHANT_CODE = process.env.COOLPAY_MERCHANT_CODE ?? '';
+
+// The popup script carries the checkout; load it over https only (plain http only from this machine).
+const JS_BASE = process.env.COOLPAY_JS_BASE ?? 'https://coolpay.id';
+const POPUP_SCRIPT = JS_BASE.endsWith('.js') ? JS_BASE : `${JS_BASE.replace(/\/+$/, '')}/v1/coolpay.js`;
+{
+  const url = new URL(POPUP_SCRIPT);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHost(url.hostname))) {
+    throw new Error('COOLPAY_JS_BASE must use https (plain http only for localhost, 127.0.0.1, and ::1).');
+  }
+}
 
 const PRODUCT = { id: 'kopi-gayo-250', name: 'Kopi Arabika Gayo 250 g', price: 50_000 };
 const STATUS_CHECK_INTERVAL_MS = 10_000;
@@ -62,8 +94,8 @@ interface Order {
   amount: number;
   status: 'pending' | 'paid';
   createdAt: string;
-  sessionId: string | null;
-  token: string | null;
+  /** The checkout session kept with the order (what forOrder returned), reused while it can still be paid. */
+  coolpaySession: OrderCheckoutSession | null;
   lastStatusCheck: number;
   paidReference: string | null;
   paidMethod: string | null;
@@ -79,6 +111,9 @@ interface CallbackLogEntry {
   verified: boolean;
   httpStatus: number;
   reason?: string;
+  /** Why a verified callback did not touch an order. */
+  ignored?: string;
+  mode?: Mode;
   event?: string;
   reference?: string;
   merchantRef?: string | null;
@@ -134,23 +169,24 @@ function publicOrder(order: Order) {
   };
 }
 
-function handleEvent(event: PaymentEvent): void {
+/** Applies a verified payment callback of the active mode. Returns why it changed nothing, if it did not. */
+function handlePaymentEvent(event: PaymentEvent): string | undefined {
   // Process once per (reference, status): CoolPay may deliver the same callback again.
   const key = `${event.reference}:${event.status}`;
-  if (processed.has(key)) return;
+  if (processed.has(key)) return 'duplicate';
   processed.add(key);
 
   const order = event.merchant_ref ? ordersByRef.get(event.merchant_ref) : undefined;
   if (!order) {
     console.warn(`[callback] unknown merchant_ref ${event.merchant_ref}: logged and answered 200`);
-    return;
+    return 'unknown_order';
   }
   if (event.event === 'payment.succeeded') {
     if (event.amount !== order.amount) {
       // Never mark an order paid for a different amount; check it by hand.
       console.warn(`[callback] ${event.reference} paid ${event.amount} for ${order.merchantRef} of ${order.amount}`);
       order.lastEvent = 'amount_mismatch';
-      return;
+      return 'amount_mismatch';
     }
     markPaid(order, { reference: event.reference, method: event.method, paidAt: event.paid_at }, 'callback');
   } else if (order.status !== 'paid') {
@@ -158,23 +194,26 @@ function handleEvent(event: PaymentEvent): void {
     // payment.failed after payment.succeeded never unpays an order.
     order.lastEvent = event.event;
   }
+  return undefined;
 }
 
 const app = express();
 app.disable('x-powered-by');
 
 // The callback route takes the RAW body: verify the bytes CoolPay signed, never a re-serialised JSON.
-app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '100kb' }), (req: Request, res: Response) => {
+app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '64kb' }), (req: Request, res: Response) => {
   if (!Buffer.isBuffer(req.body)) {
     logCallback({ verified: false, httpStatus: 400, reason: 'not_json' });
     res.status(400).json({ error: 'expected_json' });
     return;
   }
+  const signature = req.get('X-CoolPay-Signature');
   let event: CoolPayEvent;
   try {
-    event = CoolPay.webhooks.constructEvent(req.body, req.get('X-CoolPay-Signature'), CALLBACK_SECRET);
+    event = CoolPay.webhooks.constructEvent(req.body, signature, CALLBACK_SECRETS);
   } catch (err) {
     if (err instanceof CoolPaySignatureError) {
+      // No configured secret verifies: the only case answered 401.
       logCallback({ verified: false, httpStatus: 401, reason: err.reason });
       res.status(401).json({ error: 'invalid_signature' });
       return;
@@ -183,18 +222,47 @@ app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '10
     res.status(400).json({ error: 'invalid_body' });
     return;
   }
-  // A withdrawal (live money only) has no order to update here.
-  if (event.event !== 'withdrawal.completed') handleEvent(event);
-  logCallback({
-    verified: true,
-    httpStatus: 200,
-    event: event.event,
-    reference: event.reference,
-    merchantRef: event.event === 'withdrawal.completed' ? null : event.merchant_ref,
-    status: event.status,
-  });
+
+  const mode = CoolPay.webhooks.verify(req.body, signature, CALLBACK_SECRETS)!;
+  const merchantRef = event.event === 'withdrawal.completed' ? null : event.merchant_ref;
+  const entry = { verified: true, httpStatus: 200, mode, event: event.event, reference: event.reference, merchantRef, status: event.status };
+  // Verified but must not touch an order: log it and answer 200, so the merchant's queue keeps moving.
+  const ignore = (reason: string) => {
+    logCallback({ ...entry, ignored: reason });
+    res.status(200).json({ received: true, ignored: reason });
+  };
+  if (mode !== coolpay.mode) {
+    ignore('other_mode'); // for example a live callback while this shop runs with a sandbox key
+    return;
+  }
+  if (CoolPay.webhooks.eventMode(event) !== mode) {
+    ignore('mode_mismatch'); // the body's sandbox flag disagrees with the secret that signed it
+    return;
+  }
+  if (MERCHANT_CODE !== '' && event.merchant_code !== MERCHANT_CODE) {
+    ignore('merchant_mismatch');
+    return;
+  }
+
+  let ignored: string | undefined;
+  switch (event.event) {
+    case 'payment.succeeded':
+    case 'payment.failed':
+    case 'payment.expired':
+      ignored = handlePaymentEvent(event);
+      break;
+    case 'withdrawal.completed':
+      // A withdrawal reached the bank account: nothing to do in this shop (process once per reference and
+      // payment_number in yours).
+      ignored = 'withdrawal';
+      break;
+    default:
+      // An event this version does not know yet: answer 200 so it does not hold the queue.
+      ignored = 'unknown_event';
+  }
+  logCallback(ignored ? { ...entry, ignored } : entry);
   // Answer fast: callbacks of one merchant are delivered in order, a slow endpoint holds the others.
-  res.status(200).json({ received: true });
+  res.status(200).json(ignored ? { received: true, ignored } : { received: true });
 });
 
 app.use(express.json({ limit: '10kb' }));
@@ -213,8 +281,7 @@ app.post('/api/orders', (_req, res) => {
     amount: PRODUCT.price,
     status: 'pending',
     createdAt: new Date().toISOString(),
-    sessionId: null,
-    token: null,
+    coolpaySession: null,
     lastStatusCheck: 0,
     paidReference: null,
     paidMethod: null,
@@ -239,7 +306,10 @@ app.post('/api/orders/:id/checkout', async (req, res) => {
     return;
   }
   try {
-    const session = await coolpay.checkoutSessions.create(
+    // The stored session while at least 20 minutes remain; otherwise a new one with the key
+    // toko-uji-node-<order>-<amount>-<attempt n+1>, never a replay of an expired session.
+    const session = await coolpay.checkoutSessions.forOrder(
+      order.merchantRef,
       {
         merchant_ref: order.merchantRef,
         amount: order.amount,
@@ -249,13 +319,13 @@ app.post('/api/orders/:id/checkout', async (req, res) => {
           0,
           `Pesanan ${order.merchantRef}`,
         ),
+        expires_in: 3600,
       },
-      // Stable per order and amount: a double click or a retry returns the same session and token.
-      { idempotencyKey: `toko-uji-node-${order.merchantRef}-${order.amount}` },
+      order.coolpaySession,
+      { keyPrefix: 'toko-uji-node' },
     );
-    order.sessionId = session.id;
-    order.token = session.token;
-    res.json({ token: session.token, expires_at: session.expires_at });
+    order.coolpaySession = session;
+    res.json({ token: session.token, expires_at: session.expires_at, attempt: session.attempt, reused: session.reused });
   } catch (err) {
     if (err instanceof CoolPayApiError) {
       console.error(`[checkout] ${err.name} ${err.status} ${err.code} request ${err.requestId}`);
@@ -274,10 +344,11 @@ app.get('/api/orders/:id', async (req, res) => {
     return;
   }
   // Fallback when the callback is late: read the session, at most once per 10 seconds per order.
-  if (order.status === 'pending' && order.sessionId && Date.now() - order.lastStatusCheck >= STATUS_CHECK_INTERVAL_MS) {
+  const sessionId = order.coolpaySession?.id;
+  if (order.status === 'pending' && sessionId && Date.now() - order.lastStatusCheck >= STATUS_CHECK_INTERVAL_MS) {
     order.lastStatusCheck = Date.now();
     try {
-      const session = await coolpay.checkoutSessions.retrieve(order.sessionId);
+      const session = await coolpay.checkoutSessions.retrieve(sessionId);
       if (session.status === 'completed' && session.payment?.status === 'PAID' && session.payment.amount === order.amount) {
         markPaid(
           order,
@@ -303,4 +374,7 @@ for (const host of ['127.0.0.1', '::1']) {
     .on('error', (err) => console.warn(`[listen] ${host}:${PORT} not available: ${err.message}`))
     .listen(PORT, host);
 }
-console.log(`Toko Uji Node on http://localhost:${PORT} (${coolpay.mode}, API ${coolpay.baseUrl}, popup ${POPUP_SCRIPT})`);
+console.log(
+  `Toko Uji Node on http://localhost:${PORT} (${coolpay.mode}, API ${coolpay.baseUrl}, popup ${POPUP_SCRIPT}, ` +
+    `callback secrets: ${CALLBACK_SECRETS.filter(Boolean).length})`,
+);

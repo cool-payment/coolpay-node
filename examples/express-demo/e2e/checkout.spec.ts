@@ -1,23 +1,27 @@
 // Pays a demo order through the real popup and the dashboard payment simulator of a CoolPay dev or sandbox stack.
 //
 // Env: COOLPAY_ENV_FILE (KEY=VALUE file with COOLPAY_SECRET_KEY, COOLPAY_CALLBACK_SECRET, COOLPAY_API_BASE,
-// COOLPAY_DEV_API, COOLPAY_DEV_ORIGIN, COOLPAY_DASHBOARD_EMAIL, COOLPAY_DASHBOARD_PASSWORD) and optionally
-// SCREENSHOT_DIR. The test never prints a secret.
+// COOLPAY_DEV_API, COOLPAY_DEV_ORIGIN, COOLPAY_DASHBOARD_EMAIL, COOLPAY_DASHBOARD_PASSWORD, and optionally
+// COOLPAY_MERCHANT_CODE and COOLPAY_CALLBACK_SECRET_OTHER_MODE) and optionally SCREENSHOT_DIR. The test never
+// prints a secret.
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { CoolPay, generateTestHeader } from '@coolpay-id/node';
+import { otherModeSecret, readEnvFile } from './env.ts';
 
 function loadEnv(): Record<string, string> {
-  const file = process.env.COOLPAY_ENV_FILE;
-  if (!file) throw new Error('Set COOLPAY_ENV_FILE to the merchant env file of the dev stack.');
-  const env: Record<string, string> = {};
-  for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const at = line.indexOf('=');
-    if (at > 0) env[line.slice(0, at).trim()] = line.slice(at + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
-  }
-  for (const name of ['COOLPAY_SECRET_KEY', 'COOLPAY_DEV_API', 'COOLPAY_DEV_ORIGIN', 'COOLPAY_DASHBOARD_EMAIL', 'COOLPAY_DASHBOARD_PASSWORD']) {
+  if (!process.env.COOLPAY_ENV_FILE) throw new Error('Set COOLPAY_ENV_FILE to the merchant env file of the dev stack.');
+  const env = readEnvFile();
+  for (const name of [
+    'COOLPAY_SECRET_KEY',
+    'COOLPAY_CALLBACK_SECRET',
+    'COOLPAY_DEV_API',
+    'COOLPAY_DEV_ORIGIN',
+    'COOLPAY_DASHBOARD_EMAIL',
+    'COOLPAY_DASHBOARD_PASSWORD',
+  ]) {
     if (!env[name]) throw new Error(`${name} missing in COOLPAY_ENV_FILE`);
   }
   // Refuse anything but a local or sandbox stack: this test pays bills.
@@ -42,6 +46,8 @@ interface CallbackLogEntry {
   verified: boolean;
   httpStatus: number;
   reason?: string;
+  ignored?: string;
+  mode?: string;
   event?: string;
   reference?: string;
   merchantRef?: string | null;
@@ -69,6 +75,13 @@ test('pays a demo order with BCA Virtual Account through the popup and the dashb
   await expect(popup.getByText(orderRef)).toBeVisible();
   await expect(page.locator('#order-status')).toHaveText('Menunggu pembayaran');
   await shot(page, '02-popup-methods.png');
+
+  // Bayar again (a double click, a second tab): the order's stored session comes back while 20 minutes or more
+  // remain, without a new session or a replayed Idempotency-Key.
+  const orderId = await page.locator('#order-ref').getAttribute('data-order-id');
+  const again = await request.post(`/api/orders/${orderId}/checkout`);
+  expect(again.status()).toBe(200);
+  expect(await again.json()).toMatchObject({ attempt: 1, reused: true });
 
   // 3. Choose BCA Virtual Account and read the VA number.
   await popup.getByRole('button', { name: /BCA Virtual Account/ }).click();
@@ -131,7 +144,6 @@ test('pays a demo order with BCA Virtual Account through the popup and the dashb
     })
     .toMatchObject({ verified: true, httpStatus: 200, event: 'payment.succeeded', reference: bill.reference, status: 'PAID' });
 
-  const orderId = await page.locator('#order-ref').getAttribute('data-order-id');
   const order = (await (await request.get(`/api/orders/${orderId}`)).json()) as DemoOrder;
   expect(order).toMatchObject({ merchant_ref: orderRef, status: 'paid', reference: bill.reference, method: 'VA_BCA' });
   expect(['callback', 'status_check']).toContain(order.confirmed_by);
@@ -173,6 +185,75 @@ test('a callback with a bad signature gets 401 and does not change the order', a
   const after = (await callbackLog(request)).slice(before);
   expect(after.map((entry) => [entry.verified, entry.httpStatus])).toEqual(attempts.map(() => [false, 401]));
   expect(after.map((entry) => entry.reason)).toEqual(['mismatch', 'mismatch', 'malformed_header', 'missing_header', 'mismatch']);
+
+  const unchanged = (await (await request.get(`/api/orders/${order.id}`)).json()) as DemoOrder;
+  expect(unchanged).toMatchObject({ status: 'pending', reference: null, method: null, confirmed_by: null });
+});
+
+test('verified callbacks that must not touch an order get 200 ignored, and the order stays unpaid', async ({ request }) => {
+  const order = (await (await request.post('/api/orders')).json()) as DemoOrder;
+  expect(order.status).toBe('pending');
+  const sandboxSecret = env.COOLPAY_CALLBACK_SECRET!;
+  const liveSecret = otherModeSecret(env);
+  const run = Date.now().toString(36).toUpperCase();
+  const payment = (reference: string, overrides: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      event: 'payment.succeeded',
+      reference,
+      merchant_code: env.COOLPAY_MERCHANT_CODE ?? 'MRC-0000000',
+      merchant_ref: order.merchant_ref,
+      amount: 50000,
+      fee: 4000,
+      total_paid: 50000,
+      method: 'VA_BCA',
+      status: 'PAID',
+      paid_at: new Date().toISOString(),
+      sandbox: true,
+      ...overrides,
+    });
+  const withdrawal = JSON.stringify({
+    event: 'withdrawal.completed',
+    reference: `WD-${run}`,
+    merchant_code: env.COOLPAY_MERCHANT_CODE ?? 'MRC-0000000',
+    amount: 363144,
+    fee: 2000,
+    fee_bearer: 'merchant',
+    transfer_amount: 361144,
+    bank_code: 'BCA',
+    account_last4: '4821',
+    status: 'COMPLETED',
+    transfer_date: '2026-12-16',
+    paid_at: new Date().toISOString(),
+    payment_number: 1,
+    sandbox: false,
+  });
+
+  const cases: Array<[label: string, body: string, secret: string, ignored: string, mode: string]> = [
+    // A correctly signed sandbox callback whose body says live: it must never mark an order paid.
+    ['sandbox secret, sandbox: false', payment(`TEST-${run}-1`, { sandbox: false }), sandboxSecret, 'mode_mismatch', 'sandbox'],
+    // Live callbacks reach the same URL while this shop runs with a sandbox key: 200, not 401.
+    ['live secret, sandbox: false', payment(`LIVE-${run}-2`, { sandbox: false }), liveSecret, 'other_mode', 'live'],
+    ['live secret, sandbox: true', payment(`LIVE-${run}-3`), liveSecret, 'other_mode', 'live'],
+    ['withdrawal.completed, live secret', withdrawal, liveSecret, 'other_mode', 'live'],
+    ['unknown order', payment(`TEST-${run}-4`, { merchant_ref: `NODE-UNKNOWN-${run}` }), sandboxSecret, 'unknown_order', 'sandbox'],
+  ];
+  if (env.COOLPAY_MERCHANT_CODE) {
+    cases.push(['another merchant code', payment(`TEST-${run}-5`, { merchant_code: 'MRC-0000000' }), sandboxSecret, 'merchant_mismatch', 'sandbox']);
+  }
+
+  const before = (await callbackLog(request)).length;
+  for (const [label, body, secret, ignored] of cases) {
+    const res = await request.post('/coolpay/callback', {
+      headers: { 'content-type': 'application/json', 'X-CoolPay-Signature': generateTestHeader(body, secret) },
+      data: body,
+    });
+    expect(res.status(), `${label} (a server started without the e2e other-mode secret answers 401)`).toBe(200);
+    expect(await res.json(), label).toEqual({ received: true, ignored });
+  }
+  const after = (await callbackLog(request)).slice(before);
+  expect(after.map((entry) => [entry.verified, entry.httpStatus, entry.ignored, entry.mode])).toEqual(
+    cases.map(([, , , ignored, mode]) => [true, 200, ignored, mode]),
+  );
 
   const unchanged = (await (await request.get(`/api/orders/${order.id}`)).json()) as DemoOrder;
   expect(unchanged).toMatchObject({ status: 'pending', reference: null, method: null, confirmed_by: null });

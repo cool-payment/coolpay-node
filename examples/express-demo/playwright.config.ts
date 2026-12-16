@@ -1,7 +1,9 @@
 import { defineConfig, devices } from '@playwright/test';
+import { otherModeSecret, readEnvFile } from './e2e/env.ts';
 
 // Live end-to-end test against a CoolPay dev or sandbox stack. Needs COOLPAY_ENV_FILE (see README) and starts the
-// demo server itself when nothing listens on PORT yet.
+// demo server itself when nothing listens on PORT yet. A server you started yourself must have
+// COOLPAY_CALLBACK_SECRET_OTHER_MODE set to the secret the tests use (see e2e/env.ts), or the other-mode check fails.
 const port = Number(process.env.PORT ?? 8085);
 
 export default defineConfig({
@@ -27,5 +29,7 @@ export default defineConfig({
     reuseExistingServer: true,
     timeout: 30_000,
     stdout: 'pipe',
+    // The other mode's callback secret, so a live callback to this sandbox shop verifies and is ignored (200).
+    env: { COOLPAY_CALLBACK_SECRET_OTHER_MODE: otherModeSecret(readEnvFile()) },
   },
 });
