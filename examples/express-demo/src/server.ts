@@ -63,13 +63,23 @@ for (const [name, secret] of [
   ['COOLPAY_CALLBACK_SECRET', CALLBACK_SECRETS[0]!],
   ['COOLPAY_CALLBACK_SECRET_OTHER_MODE', CALLBACK_SECRETS[1]!],
 ] as const) {
-  if (secret === '') continue;
-  const mode = CoolPay.webhooks.secretMode(secret);
+  // The SDK ignores whitespace around a secret (a trailing newline from an env file) and refuses whitespace inside.
+  let cleaned: string;
+  try {
+    cleaned = CoolPay.webhooks.normalizeSecret(secret);
+  } catch {
+    throw new Error(`${name} has whitespace or a line break inside; copy it again from the CoolPay Dashboard.`);
+  }
+  if (cleaned === '') {
+    if (name === 'COOLPAY_CALLBACK_SECRET') throw new Error(`Set ${name}: it is blank.`);
+    continue;
+  }
+  const mode = CoolPay.webhooks.secretMode(cleaned);
   if (mode === null) throw new Error(`${name} must start with cp_test_whsec_ or cp_live_whsec_.`);
   const expected = name === 'COOLPAY_CALLBACK_SECRET' ? coolpay.mode : coolpay.mode === 'live' ? 'sandbox' : 'live';
   if (mode !== expected) console.warn(`[config] ${name} is a ${mode} secret; expected the ${expected} one.`);
 }
-if (CALLBACK_SECRETS[1] === '') {
+if (CALLBACK_SECRETS[1]!.trim() === '') {
   console.warn('[config] COOLPAY_CALLBACK_SECRET_OTHER_MODE is not set: callbacks of the other mode get 401.');
 }
 /** Optional: callbacks for another merchant code are ignored (200). */
@@ -376,5 +386,5 @@ for (const host of ['127.0.0.1', '::1']) {
 }
 console.log(
   `Toko Uji Node on http://localhost:${PORT} (${coolpay.mode}, API ${coolpay.baseUrl}, popup ${POPUP_SCRIPT}, ` +
-    `callback secrets: ${CALLBACK_SECRETS.filter(Boolean).length})`,
+    `callback secrets: ${CALLBACK_SECRETS.filter((secret) => secret.trim() !== '').length})`,
 );

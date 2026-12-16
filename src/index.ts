@@ -31,6 +31,7 @@ export {
   EVENT_HEADER,
   eventMode,
   generateTestHeader,
+  normalizeSecret,
   secretMode,
   SIGNATURE_HEADER,
   verify,

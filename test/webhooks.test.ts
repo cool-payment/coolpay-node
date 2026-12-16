@@ -8,6 +8,7 @@ import {
   CoolPaySignatureError,
   eventMode,
   generateTestHeader,
+  normalizeSecret,
   secretMode,
   verify,
   verifySignature,
@@ -57,6 +58,7 @@ describe('verifySignature', () => {
     expect(CoolPay.webhooks.verify).toBe(verify);
     expect(CoolPay.webhooks.secretMode).toBe(secretMode);
     expect(CoolPay.webhooks.eventMode).toBe(eventMode);
+    expect(CoolPay.webhooks.normalizeSecret).toBe(normalizeSecret);
     expect(CoolPay.webhooks.SIGNATURE_HEADER).toBe('X-CoolPay-Signature');
   });
 
@@ -259,11 +261,81 @@ describe('callback secrets of both modes', () => {
   });
 });
 
+describe('whitespace around and inside the callback secret', () => {
+  it.each([
+    ['a trailing LF', `${BE_SECRET}\n`],
+    ['a trailing CRLF', `${BE_SECRET}\r\n`],
+    ['spaces and a tab around it', ` \t${BE_SECRET} \t`],
+  ])('ignores %s in every helper', (_label, pasted) => {
+    // A secret read with its line break (for example `echo ... | vercel env add`) used to pass secretMode() and then
+    // fail every callback with 401, which holds the merchant's callback queue for about an hour.
+    expect(normalizeSecret(pasted)).toBe(BE_SECRET);
+    expect(generateTestHeader(BE_BODY, pasted)).toBe(BE_HEADER);
+    expect(verifySignature(BE_BODY, BE_HEADER, pasted)).toBe(true);
+    expect(constructEvent(BE_BODY, BE_HEADER, pasted).reference).toBe('TEST-0007');
+    expect(constructEvent(BE_BODY, BE_HEADER, ['', pasted]).reference).toBe('TEST-0007');
+    expect(constructEvent(LIVE_BODY, signCallback(LIVE_BODY, LIVE_SECRET), [pasted, `${LIVE_SECRET}\n`]).reference).toBe(
+      'LIVE-0007',
+    );
+    expect(verify(BE_BODY, BE_HEADER, [pasted])).toBe('sandbox');
+    expect(secretMode(pasted)).toBe('sandbox');
+  });
+
+  it('counts a blank secret as none', () => {
+    expect(normalizeSecret(' \r\n')).toBe('');
+    expect(normalizeSecret(undefined)).toBe('');
+    expect(normalizeSecret(null)).toBe('');
+    expect(secretMode('\n')).toBeNull();
+    expect(() => verifySignature(BE_BODY, BE_HEADER, '\n')).toThrow(/callback secret is empty/);
+    expect(() => generateTestHeader(BE_BODY, ' \t')).toThrow(/callback secret is empty/);
+    for (const secrets of [' \n', [' \n', '\r\n'], ['\t', undefined]]) {
+      expect(() => constructEvent(BE_BODY, BE_HEADER, secrets)).toThrow(/no callback secret is configured/);
+      expect(() => verify(BE_BODY, BE_HEADER, secrets)).toThrow(/no callback secret is configured/);
+    }
+    // A blank other-mode secret is skipped like an empty one.
+    expect(verify(BE_BODY, BE_HEADER, [BE_SECRET, '  \n'])).toBe('sandbox');
+  });
+
+  it.each([
+    ['a space inside', 'cp_test_whsec_dGVzdC1j YWxsYmFjaw'],
+    ['a line break inside', 'cp_test_whsec_dGVzdC1j\nYWxsYmFjaw'],
+    ['a CRLF inside', 'cp_test_whsec_dGVzdC1j\r\nYWxsYmFjaw'],
+    ['a tab inside', 'cp_test_whsec_dGVzdC1j\tYWxsYmFjaw'],
+    ['a no-break space inside', 'cp_test_whsec_dGVzdC1j\u00a0YWxsYmFjaw'],
+    ['a control character inside', 'cp_test_whsec_dGVzdC1j\u0000YWxsYmFjaw'],
+  ])('treats a secret with %s as a configuration error that never shows the secret', (_label, broken) => {
+    expect(secretMode(broken)).toBeNull();
+    const calls = [
+      () => normalizeSecret(broken),
+      () => generateTestHeader(BE_BODY, broken),
+      () => verifySignature(BE_BODY, BE_HEADER, broken),
+      // Even when another configured secret would verify the body: the configuration has to be fixed.
+      () => constructEvent(BE_BODY, BE_HEADER, [BE_SECRET, broken]),
+      () => verify(BE_BODY, BE_HEADER, [BE_SECRET, broken]),
+    ];
+    for (const call of calls) {
+      let error: unknown;
+      try {
+        call();
+      } catch (err) {
+        error = err;
+      }
+      expect(error).toBeInstanceOf(TypeError);
+      expect(error).not.toBeInstanceOf(CoolPaySignatureError);
+      expect((error as Error).message).toContain('whitespace or a line break inside');
+      expect((error as Error).message).not.toContain('YWxsYmFjaw');
+      expect((error as Error).message).not.toContain('dGVzdC1j');
+    }
+  });
+});
+
 describe('secretMode and eventMode', () => {
   it.each([
     ['cp_test_whsec_abc', 'sandbox'],
     ['cp_live_whsec_abc', 'live'],
     ['  cp_live_whsec_abc\n', 'live'],
+    ['cp_live_whsec_a bc', null],
+    [' \n', null],
     ['cp_test_whsec_', null],
     ['cp_live_whsec_', null],
     ['cp_test_sk_abc', null],

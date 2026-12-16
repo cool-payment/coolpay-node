@@ -91,9 +91,10 @@ export function handleBoth(rawBody: string, header: string | null, sandbox: stri
   const mode: Mode | null = CoolPay.webhooks.verify(rawBody, header, secrets);
   const flag: Mode | null = CoolPay.webhooks.eventMode(event);
   const secretMode: Mode | null = CoolPay.webhooks.secretMode(sandbox);
+  const cleaned: string = CoolPay.webhooks.normalizeSecret(live);
   // @ts-expect-error secrets are strings, not numbers
   CoolPay.webhooks.constructEvent(rawBody, header, [1]);
-  return `${mode} ${flag} ${secretMode}`;
+  return `${mode} ${flag} ${secretMode} ${cleaned.length}`;
 }
 
 export async function forOrder(stored: unknown): Promise<StoredCheckoutSession> {

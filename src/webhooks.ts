@@ -47,8 +47,36 @@ function bodyBytes(rawBody: RawBody): Uint8Array {
   );
 }
 
+// Whitespace or a control character left inside a secret after trimming: it was copied wrongly.
+const BROKEN_SECRET = /[\s\x00-\x1f\x7f]/u;
+
+/**
+ * The callback secret without surrounding whitespace (`''` for an empty, blank, `null`, or `undefined` one). This is
+ * the one place that cleans a secret: `generateTestHeader()`, `verifySignature()`, `verify()`, `secretMode()`, and
+ * `constructEvent()` all use it, so whitespace around a pasted secret (a trailing newline from an env file or from
+ * `echo ... | vercel env add`) never changes the result.
+ *
+ * @throws {TypeError} when whitespace or a control character remains inside the secret: it was copied wrongly, and
+ *   no callback could verify. The message never contains the secret.
+ */
+export function normalizeSecret(secret: string | null | undefined): string {
+  if (secret === undefined || secret === null) return '';
+  if (typeof secret !== 'string') {
+    throw new TypeError('CoolPay webhooks: the callback secret must be a string or a list of strings.');
+  }
+  const trimmed = secret.trim();
+  if (BROKEN_SECRET.test(trimmed)) {
+    throw new TypeError(
+      'CoolPay webhooks: the callback secret contains whitespace or a line break inside; ' +
+        'copy it again from the CoolPay Dashboard.',
+    );
+  }
+  return trimmed;
+}
+
+/** The HMAC key of a secret that normalizeSecret() already cleaned. */
 function secretBytes(secret: string): Uint8Array {
-  if (typeof secret !== 'string' || secret.length === 0) {
+  if (secret === '') {
     // An empty key would make every signature forgeable, so a missing secret is a hard error.
     throw new TypeError('CoolPay webhooks: the callback secret is empty. Set it from Dashboard > Integrasi.');
   }
@@ -60,16 +88,21 @@ function secretBytes(secret: string): Uint8Array {
   return encoder.encode(secret);
 }
 
-/** The non-empty secrets of a string or a list. Throws a configuration error when none is left. */
+/** The mode of a secret that normalizeSecret() already cleaned. */
+function modeOf(secret: string): Mode | null {
+  for (const [prefix, mode] of SECRET_MODES) {
+    if (secret.startsWith(prefix) && secret.length > prefix.length) return mode;
+  }
+  return null;
+}
+
+/** The non-blank secrets of a string or a list, normalised. Throws a configuration error when none is left. */
 function secretList(secrets: CallbackSecrets): string[] {
   const list: readonly unknown[] = Array.isArray(secrets) ? secrets : [secrets];
   const usable: string[] = [];
   for (const secret of list) {
-    if (secret === undefined || secret === null || secret === '') continue;
-    if (typeof secret !== 'string') {
-      throw new TypeError('CoolPay webhooks: the callback secret must be a string or a list of strings.');
-    }
-    usable.push(secret);
+    const normalized = normalizeSecret(secret as string | null | undefined);
+    if (normalized !== '') usable.push(normalized);
   }
   if (usable.length === 0) {
     throw new TypeError(
@@ -107,26 +140,28 @@ function matchingSecret(body: Uint8Array, signature: Uint8Array, keys: readonly 
  *
  * @param rawBody The raw request body, exactly as received.
  * @param header The `X-CoolPay-Signature` header value.
- * @param secret Your callback secret (`cp_test_whsec_...` or `cp_live_whsec_...`).
+ * @param secret Your callback secret (`cp_test_whsec_...` or `cp_live_whsec_...`). Whitespace around it is ignored.
+ * @throws {TypeError} when the secret is empty or blank, or has whitespace inside (configuration errors).
  */
 export function verifySignature(rawBody: RawBody, header: string | null | undefined, secret: string): boolean {
   const body = bodyBytes(rawBody);
-  const key = secretBytes(secret);
+  const key = secretBytes(normalizeSecret(secret));
   const parsed = parseHeader(header);
   return parsed.ok && matchingSecret(body, parsed.signature, [key]) === 0;
 }
 
 /**
  * The mode of a callback secret: `sandbox` for `cp_test_whsec_...`, `live` for `cp_live_whsec_...`, otherwise
- * `null`.
+ * `null` (also for a secret with whitespace inside). Whitespace around the secret is ignored, as in every other
+ * callback helper.
  */
 export function secretMode(secret: string): Mode | null {
   if (typeof secret !== 'string') return null;
-  const trimmed = secret.trim();
-  for (const [prefix, mode] of SECRET_MODES) {
-    if (trimmed.startsWith(prefix) && trimmed.length > prefix.length) return mode;
+  try {
+    return modeOf(normalizeSecret(secret));
+  } catch {
+    return null;
   }
-  return null;
 }
 
 /**
@@ -145,15 +180,16 @@ export function eventMode(event: { readonly sandbox?: unknown } | null | undefin
  * when no secret verifies or the header is missing or malformed. Every secret is checked in constant time, and
  * all of them are always checked.
  *
- * @param secrets One callback secret or a list; empty entries are skipped.
- * @throws {TypeError} when no secret is configured, or a secret does not start with `cp_test_whsec_` or
- *   `cp_live_whsec_` (its mode cannot be told). Configuration errors: answer 5xx, not 401.
+ * @param secrets One callback secret or a list; empty and blank entries are skipped, whitespace around a secret is
+ *   ignored.
+ * @throws {TypeError} when no secret is configured, a secret has whitespace inside, or a secret does not start with
+ *   `cp_test_whsec_` or `cp_live_whsec_` (its mode cannot be told). Configuration errors: answer 5xx, not 401.
  */
 export function verify(rawBody: RawBody, header: string | null | undefined, secrets: CallbackSecrets): Mode | null {
   const body = bodyBytes(rawBody);
   const list = secretList(secrets);
   const modes = list.map((secret) => {
-    const mode = secretMode(secret);
+    const mode = modeOf(secret);
     if (mode === null) {
       throw new TypeError(
         'CoolPay webhooks: a callback secret starts with cp_test_whsec_ (sandbox) or cp_live_whsec_ (live); ' +
@@ -174,9 +210,11 @@ export function verify(rawBody: RawBody, header: string | null | undefined, secr
  * `status`; narrow on `event`.
  *
  * @param secrets One callback secret or a list (for example the sandbox and the live secret). The body is accepted
- *   when any of them verifies; empty entries in a list are skipped. Use `verify()` to learn which mode signed it.
+ *   when any of them verifies; empty and blank entries in a list are skipped, whitespace around a secret is ignored.
+ *   Use `verify()` to learn which mode signed it.
  * @throws {CoolPaySignatureError} when the signature is missing, malformed, or matches no secret. Answer 401.
- * @throws {TypeError} when no callback secret is configured. A configuration error: answer 5xx, not 401.
+ * @throws {TypeError} when no callback secret is configured or a secret has whitespace inside. A configuration
+ *   error: answer 5xx, not 401.
  * @throws {CoolPayError} when the verified body is not a CoolPay callback.
  */
 export function constructEvent(
@@ -223,10 +261,11 @@ export function constructEvent(
 }
 
 /**
- * Builds a signature header the way CoolPay does. For tests of your own callback handler only.
+ * Builds a signature header the way CoolPay does. For tests of your own callback handler only. Whitespace around the
+ * secret is ignored.
  */
 export function generateTestHeader(rawBody: RawBody, secret: string): string {
-  return `sha256=${toHex(hmacSha256(secretBytes(secret), bodyBytes(rawBody)))}`;
+  return `sha256=${toHex(hmacSha256(secretBytes(normalizeSecret(secret)), bodyBytes(rawBody)))}`;
 }
 
 /** Callback helpers, also available as `CoolPay.webhooks`. */
@@ -236,6 +275,7 @@ export const webhooks = {
   verify,
   secretMode,
   eventMode,
+  normalizeSecret,
   generateTestHeader,
   SIGNATURE_HEADER,
   EVENT_HEADER,

@@ -22,6 +22,8 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   memberi mode secret yang cocok, `secretMode` dan `eventMode` memberi mode sebuah secret dan sebuah callback, serta
   `verifySignature` dan `generateTestHeader`. Semua secret diperiksa dengan perbandingan waktu konstan. HMAC memakai
   `node:crypto` bila runtime menyediakannya dan JavaScript murni di runtime lain, sinkron di semua runtime.
+- `normalizeSecret`: satu tempat yang membersihkan callback secret untuk semua fungsi callback. Spasi dan baris baru
+  di awal atau akhir diabaikan, secret kosong atau hanya spasi dianggap tidak ada.
 - Tipe `CoolPayEvent` untuk `payment.succeeded`, `payment.failed`, `payment.expired` (`PaymentEvent`), dan
   `withdrawal.completed` (`WithdrawalCompletedEvent`).
 - `buildCheckoutItems` untuk aturan jumlah item checkout, dan `isLoopbackHost`.
@@ -38,6 +40,9 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   lunas.
 - README dan contoh tidak memakai `Idempotency-Key` dari pesanan dan nominal saja, karena key itu memutar ulang sesi
   yang sudah kedaluwarsa selama 24 jam.
+- Callback secret dengan baris baru di akhir (misalnya dari `echo ... | vercel env add`) tidak lagi lolos
+  pemeriksaan mode lalu membuat setiap callback dijawab `401`. Secret yang berisi spasi, tab, baris baru, atau
+  karakter kontrol di tengahnya ditolak dengan `TypeError` sebagai kesalahan pengaturan, tanpa menampilkan isinya.
 - `baseUrl` wajib `https`; `http` hanya diterima untuk `localhost`, `127.0.0.1`, dan `::1`.
 - ID dan referensi yang kosong, hanya `.` atau `..`, berisi `/`, `\`, atau karakter kontrol, atau lebih dari 200
   karakter ditolak sebelum dikirim, supaya tidak memanggil rute lain.

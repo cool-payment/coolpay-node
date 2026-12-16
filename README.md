@@ -237,6 +237,11 @@ Contoh lengkap dengan semua event ada di `examples/nextjs-route.ts`.
   Setiap secret harus diawali `cp_test_whsec_` atau `cp_live_whsec_`, selain itu `TypeError`.
 - `secretMode(secret)` dan `eventMode(event)` memberi mode sebuah secret dan sebuah callback (`eventMode` membaca
   field `sandbox`: `true` berarti `'sandbox'`, `false` berarti `'live'`, selain itu `null`).
+- Spasi dan baris baru di awal atau akhir secret (misalnya terbawa dari file `.env` atau dari
+  `echo ... | vercel env add`) diabaikan oleh semua fungsi ini, lewat `normalizeSecret(secret)`. Secret yang kosong
+  atau hanya berisi spasi dianggap tidak ada. Secret yang masih berisi spasi, tab, atau baris baru di tengahnya
+  dianggap salah salin: `TypeError` (isi secret tidak ditampilkan), dan `secretMode()` memberi `null`. Itu kesalahan
+  pengaturan, jadi jawab `5xx` supaya CoolPay mengirim ulang setelah diperbaiki.
 - Semua secret selalu diperiksa, masing-masing dengan perbandingan waktu konstan, juga setelah ada yang cocok.
 - Hanya perlu jawaban `true` atau `false` untuk satu secret? Pakai `verifySignature(rawBody, header, secret)`.
 
