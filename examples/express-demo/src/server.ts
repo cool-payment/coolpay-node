@@ -82,7 +82,10 @@ for (const [name, secret] of [
 if (CALLBACK_SECRETS[1]!.trim() === '') {
   console.warn('[config] COOLPAY_CALLBACK_SECRET_OTHER_MODE is not set: callbacks of the other mode get 401.');
 }
-/** Optional: callbacks for another merchant code are ignored (200). */
+/**
+ * Optional: the merchant code this shop expects. A verified callback with another code is a configuration warning
+ * (logged), never a reason to drop a payment: the signature already proves the callback is for this merchant.
+ */
 const MERCHANT_CODE = process.env.COOLPAY_MERCHANT_CODE ?? '';
 
 // The popup script carries the checkout; load it over https only (plain http only from this machine).
@@ -123,6 +126,8 @@ interface CallbackLogEntry {
   reason?: string;
   /** Why a verified callback did not touch an order. */
   ignored?: string;
+  /** A configuration problem seen in a verified callback that was still applied. */
+  warning?: string;
   mode?: Mode;
   event?: string;
   reference?: string;
@@ -249,9 +254,15 @@ app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '64
     ignore('mode_mismatch'); // the body's sandbox flag disagrees with the secret that signed it
     return;
   }
+  let warning: string | undefined;
   if (MERCHANT_CODE !== '' && event.merchant_code !== MERCHANT_CODE) {
-    ignore('merchant_mismatch');
-    return;
+    // The signature already proves this callback belongs to this merchant's secret, so the configured code is wrong
+    // (a typo, another account's code). Warn and still apply the event: ignoring it would drop every payment.
+    console.warn(
+      `[config] callback ${event.reference} carries merchant_code ${event.merchant_code}, but COOLPAY_MERCHANT_CODE is ` +
+        `${MERCHANT_CODE}. Fix the setting; the event is still applied.`,
+    );
+    warning = 'merchant_code_mismatch';
   }
 
   let ignored: string | undefined;
@@ -270,7 +281,7 @@ app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '64
       // An event this version does not know yet: answer 200 so it does not hold the queue.
       ignored = 'unknown_event';
   }
-  logCallback(ignored ? { ...entry, ignored } : entry);
+  logCallback({ ...entry, ...(ignored ? { ignored } : {}), ...(warning ? { warning } : {}) });
   // Answer fast: callbacks of one merchant are delivered in order, a slow endpoint holds the others.
   res.status(200).json(ignored ? { received: true, ignored } : { received: true });
 });

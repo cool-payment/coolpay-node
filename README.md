@@ -306,9 +306,14 @@ bisa menambah event baru.
 - Tidak ada callback secret yang cocok: jawab `401` dan jangan ubah apa pun. Pasang callback secret kedua mode supaya
   callback sandbox tidak ditolak `401` saat toko berjalan live (dan sebaliknya).
 - Callback yang sah tetapi tidak bisa diterapkan: catat, lalu jawab `200`. Termasuk callback mode lain, callback yang
-  field `sandbox`-nya tidak sesuai dengan secret yang cocok, `merchant_code` lain, `merchant_ref` yang tidak dikenal,
-  pesanan yang tidak menunggu pembayaran, dan event yang belum dikenal. Jawab `5xx` hanya untuk gangguan sementara di
-  server Anda yang memang ingin diulang CoolPay.
+  field `sandbox`-nya tidak sesuai dengan secret yang cocok, `merchant_ref` yang tidak dikenal, pesanan yang tidak
+  menunggu pembayaran, dan event yang belum dikenal. Jawab `5xx` hanya untuk gangguan sementara di server Anda yang
+  memang ingin diulang CoolPay.
+- Jangan pernah mengabaikan callback karena `merchant_code`. Signature yang cocok sudah membuktikan callback itu untuk
+  akun Anda. Bila `merchant_code` berbeda dari kode yang Anda simpan, itu kesalahan pengaturan (misalnya salah ketik):
+  catat sebagai peringatan, lalu tetap proses event-nya. Mengabaikannya berarti setiap pembayaran hilang tanpa
+  terlihat. Bila Anda perlu menyimpan kode merchant, ambil dari callback yang sudah terverifikasi, jangan minta
+  diketik.
 - Cocokkan `merchant_ref` dan `amount` (bukan `total_paid`) dengan pesanan Anda sebelum menandai lunas.
 - Proses sekali per pasangan (`reference`, `status`). Callback yang sama bisa datang lebih dari sekali.
 - Setelah `payment.succeeded` untuk satu pesanan, abaikan `payment.failed` atau `payment.expired` yang datang
@@ -526,7 +531,8 @@ awal sampai akhir: tombol Bayar, sesi yang dipakai lagi per pesanan (`forOrder`)
 raw body untuk kedua mode, dan status pesanan yang hanya berubah menjadi Lunas dari server. Uji Playwright di folder
 yang sama membayar pesanan itu lewat popup dan Simulator pembayaran di dashboard, lalu memeriksa bahwa callback palsu
 dijawab `401` dan callback sah yang tidak boleh menyentuh pesanan (mode lain, field `sandbox` yang tidak sesuai,
-pesanan tidak dikenal, `merchant_code` lain) dijawab `200` tanpa mengubah pesanan.
+pesanan tidak dikenal) dijawab `200` tanpa mengubah pesanan. Uji yang sama memastikan callback dengan
+`merchant_code` lain tetap diproses dengan peringatan.
 
 ```bash
 npm run build                      # di root repo, karena contoh memakai paket ini dari folder lokal
@@ -540,8 +546,8 @@ COOLPAY_ENV_FILE=/path/ke/merchant.env npm run test:e2e  # Playwright, Chromium 
 
 - `COOLPAY_SECRET_KEY`, `COOLPAY_CALLBACK_SECRET` (callback secret mode kunci itu), `COOLPAY_API_BASE` (opsional),
   dan `COOLPAY_JS_BASE` (wajib `https`, kecuali `localhost`, `127.0.0.1`, dan `::1`).
-- Opsional `COOLPAY_CALLBACK_SECRET_OTHER_MODE` (callback secret mode yang lain) dan `COOLPAY_MERCHANT_CODE` (callback
-  untuk kode merchant lain diabaikan dengan `200`).
+- Opsional `COOLPAY_CALLBACK_SECRET_OTHER_MODE` (callback secret mode yang lain) dan `COOLPAY_MERCHANT_CODE` (bila
+  callback membawa kode merchant lain, server mencatat peringatan pengaturan dan event tetap diproses).
 - Untuk uji end-to-end: `COOLPAY_DEV_API`, `COOLPAY_DEV_ORIGIN`, `COOLPAY_DASHBOARD_EMAIL`, dan
   `COOLPAY_DASHBOARD_PASSWORD`. Bila `COOLPAY_CALLBACK_SECRET_OTHER_MODE` tidak diisi, server yang dijalankan
   Playwright memakai secret live buatan khusus uji (`e2e/env.ts`). Server yang Anda jalankan sendiri harus memakai

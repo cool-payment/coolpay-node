@@ -43,6 +43,9 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   bila tidak ada secret yang cocok, dan menjawab `200` tanpa menyentuh pesanan untuk callback mode lain atau callback
   yang field `sandbox`-nya tidak sesuai dengan secret yang cocok. Pembayaran sandbox tidak bisa menandai pesanan live
   lunas.
+- README dan contoh tidak pernah mengabaikan callback karena `merchant_code`: signature yang cocok sudah membuktikan
+  merchant-nya, jadi kode yang berbeda dari `COOLPAY_MERCHANT_CODE` dicatat sebagai peringatan pengaturan dan event
+  tetap diproses. Sebelumnya salah ketik kode merchant membuat setiap pembayaran diabaikan.
 - README dan contoh tidak memakai `Idempotency-Key` dari pesanan dan nominal saja, karena key itu memutar ulang sesi
   yang sudah kedaluwarsa selama 24 jam.
 - Callback secret dengan baris baru di akhir (misalnya dari `echo ... | vercel env add`) tidak lagi lolos

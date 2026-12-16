@@ -47,6 +47,7 @@ interface CallbackLogEntry {
   httpStatus: number;
   reason?: string;
   ignored?: string;
+  warning?: string;
   mode?: string;
   event?: string;
   reference?: string;
@@ -56,6 +57,30 @@ interface CallbackLogEntry {
 
 const callbackLog = async (request: APIRequestContext) =>
   (await (await request.get('/api/callback-log')).json()) as CallbackLogEntry[];
+
+/** A payment callback body for a demo order, as CoolPay sends it (sandbox, the env file's merchant code). */
+const paymentBody = (merchantRef: string, reference: string, overrides: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    event: 'payment.succeeded',
+    reference,
+    merchant_code: env.COOLPAY_MERCHANT_CODE ?? 'MRC-0000000',
+    merchant_ref: merchantRef,
+    amount: 50000,
+    fee: 4000,
+    total_paid: 50000,
+    method: 'VA_BCA',
+    status: 'PAID',
+    paid_at: new Date().toISOString(),
+    sandbox: true,
+    ...overrides,
+  });
+
+/** Posts a callback signed with `secret`, the way CoolPay does. */
+const sendCallback = (request: APIRequestContext, body: string, secret: string) =>
+  request.post('/coolpay/callback', {
+    headers: { 'content-type': 'application/json', 'X-CoolPay-Signature': generateTestHeader(body, secret) },
+    data: body,
+  });
 
 test('pays a demo order with BCA Virtual Account through the popup and the dashboard simulator', async ({ page, browser, request }) => {
   const coolpay = new CoolPay(env.COOLPAY_SECRET_KEY!, { baseUrl: env.COOLPAY_API_BASE ?? env.COOLPAY_DEV_API });
@@ -197,20 +222,7 @@ test('verified callbacks that must not touch an order get 200 ignored, and the o
   const liveSecret = otherModeSecret(env);
   const run = Date.now().toString(36).toUpperCase();
   const payment = (reference: string, overrides: Record<string, unknown> = {}) =>
-    JSON.stringify({
-      event: 'payment.succeeded',
-      reference,
-      merchant_code: env.COOLPAY_MERCHANT_CODE ?? 'MRC-0000000',
-      merchant_ref: order.merchant_ref,
-      amount: 50000,
-      fee: 4000,
-      total_paid: 50000,
-      method: 'VA_BCA',
-      status: 'PAID',
-      paid_at: new Date().toISOString(),
-      sandbox: true,
-      ...overrides,
-    });
+    paymentBody(order.merchant_ref, reference, overrides);
   const withdrawal = JSON.stringify({
     event: 'withdrawal.completed',
     reference: `WD-${run}`,
@@ -237,16 +249,10 @@ test('verified callbacks that must not touch an order get 200 ignored, and the o
     ['withdrawal.completed, live secret', withdrawal, liveSecret, 'other_mode', 'live'],
     ['unknown order', payment(`TEST-${run}-4`, { merchant_ref: `NODE-UNKNOWN-${run}` }), sandboxSecret, 'unknown_order', 'sandbox'],
   ];
-  if (env.COOLPAY_MERCHANT_CODE) {
-    cases.push(['another merchant code', payment(`TEST-${run}-5`, { merchant_code: 'MRC-0000000' }), sandboxSecret, 'merchant_mismatch', 'sandbox']);
-  }
 
   const before = (await callbackLog(request)).length;
   for (const [label, body, secret, ignored] of cases) {
-    const res = await request.post('/coolpay/callback', {
-      headers: { 'content-type': 'application/json', 'X-CoolPay-Signature': generateTestHeader(body, secret) },
-      data: body,
-    });
+    const res = await sendCallback(request, body, secret);
     expect(res.status(), `${label} (a server started without the e2e other-mode secret answers 401)`).toBe(200);
     expect(await res.json(), label).toEqual({ received: true, ignored });
   }
@@ -257,4 +263,25 @@ test('verified callbacks that must not touch an order get 200 ignored, and the o
 
   const unchanged = (await (await request.get(`/api/orders/${order.id}`)).json()) as DemoOrder;
   expect(unchanged).toMatchObject({ status: 'pending', reference: null, method: null, confirmed_by: null });
+});
+
+test('a verified callback with another merchant code is still applied, with a configuration warning', async ({ request }) => {
+  // The signature proves the callback is for this merchant's secret; a wrong COOLPAY_MERCHANT_CODE must never drop
+  // a payment.
+  const order = (await (await request.post('/api/orders')).json()) as DemoOrder;
+  const reference = `TEST-${Date.now().toString(36).toUpperCase()}-MC`;
+  const body = paymentBody(order.merchant_ref, reference, { merchant_code: 'MRC-0000000' });
+  const before = (await callbackLog(request)).length;
+  const res = await sendCallback(request, body, env.COOLPAY_CALLBACK_SECRET!);
+  expect(res.status()).toBe(200);
+  expect(await res.json()).toEqual({ received: true });
+
+  const [entry] = (await callbackLog(request)).slice(before);
+  const expectWarning = Boolean(env.COOLPAY_MERCHANT_CODE) && env.COOLPAY_MERCHANT_CODE !== 'MRC-0000000';
+  expect(entry).toMatchObject({ verified: true, httpStatus: 200, event: 'payment.succeeded', reference, mode: 'sandbox' });
+  expect(entry!.ignored).toBeUndefined();
+  expect(entry!.warning).toBe(expectWarning ? 'merchant_code_mismatch' : undefined);
+
+  const paid = (await (await request.get(`/api/orders/${order.id}`)).json()) as DemoOrder;
+  expect(paid).toMatchObject({ status: 'paid', reference, method: 'VA_BCA', confirmed_by: 'callback' });
 });
