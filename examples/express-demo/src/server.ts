@@ -117,6 +117,8 @@ interface Order {
   /** Extra PAID references on an already paid order: a duplicate payment to refund by hand. */
   duplicatePayments: string[];
   lastEvent: string | null;
+  /** Staff notes, for example a failed or expired bill. A note never changes whether the order can be paid. */
+  notes: string[];
 }
 
 interface CallbackLogEntry {
@@ -181,6 +183,7 @@ function publicOrder(order: Order) {
     confirmed_by: order.confirmedBy,
     duplicate_payments: order.duplicatePayments,
     last_event: order.lastEvent,
+    notes: order.notes,
   };
 }
 
@@ -204,10 +207,17 @@ function handlePaymentEvent(event: PaymentEvent): string | undefined {
       return 'amount_mismatch';
     }
     markPaid(order, { reference: event.reference, method: event.method, paidAt: event.paid_at }, 'callback');
-  } else if (order.status !== 'paid') {
-    // payment.failed / payment.expired: the order stays unpaid; the customer can pick another method. A late
-    // payment.failed after payment.succeeded never unpays an order.
-    order.lastEvent = event.event;
+  } else {
+    // payment.failed and payment.expired are per bill, not per order: the customer can pick another method in the
+    // same session. So this is a note only: the order stays payable until its session's expires_at, and one failed
+    // or expired bill never cancels it. A late failed or expired bill after payment.succeeded never unpays it.
+    const until = order.coolpaySession?.expires_at;
+    const note =
+      `${event.event} for bill ${event.reference}` +
+      (order.status === 'paid' ? ' after the order was paid' : `; the order stays payable${until ? ` until ${until}` : ''}`);
+    order.notes.push(note);
+    console.log(`[order ${order.merchantRef}] note: ${note}`);
+    if (order.status !== 'paid') order.lastEvent = event.event;
   }
   return undefined;
 }
@@ -310,6 +320,7 @@ app.post('/api/orders', (_req, res) => {
     confirmedBy: null,
     duplicatePayments: [],
     lastEvent: null,
+    notes: [],
   };
   orders.set(id, order);
   ordersByRef.set(merchantRef, order);

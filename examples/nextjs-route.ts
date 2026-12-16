@@ -42,7 +42,14 @@ async function readBody(req: Request, limit: number): Promise<Uint8Array | null>
 
 async function applyPayment(event: PaymentEvent): Promise<void> {
   // Look the order up by event.merchant_ref; process once per (reference, status); compare event.amount with the
-  // order total; after payment.succeeded ignore a later failed or expired. Unknown order: log it, still answer 200.
+  // order total before marking it paid. Unknown order: log it, still answer 200.
+  void event;
+}
+
+async function noteEndedBill(event: PaymentEvent): Promise<void> {
+  // payment.failed and payment.expired are per bill, not per order: the customer can pick another method in the same
+  // session. Add a note to the order and keep it payable until its session's expires_at; never cancel the order or
+  // restock from one failed or expired bill, and never unpay an order that is already paid.
   void event;
 }
 
@@ -70,9 +77,11 @@ export async function POST(req: Request): Promise<Response> {
 
   switch (event.event) {
     case 'payment.succeeded':
+      await applyPayment(event);
+      break;
     case 'payment.failed':
     case 'payment.expired':
-      await applyPayment(event);
+      await noteEndedBill(event);
       break;
     case 'withdrawal.completed':
       // A withdrawal reached your bank account (live only). Record it once per (reference, payment_number).

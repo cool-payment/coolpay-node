@@ -46,6 +46,8 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 - README dan contoh tidak pernah mengabaikan callback karena `merchant_code`: signature yang cocok sudah membuktikan
   merchant-nya, jadi kode yang berbeda dari `COOLPAY_MERCHANT_CODE` dicatat sebagai peringatan pengaturan dan event
   tetap diproses. Sebelumnya salah ketik kode merchant membuat setiap pembayaran diabaikan.
+- README dan contoh memperlakukan `payment.failed` dan `payment.expired` sebagai catatan per tagihan: pesanan tetap
+  bisa dibayar dengan metode lain sampai `expires_at` sesinya dan tidak dibatalkan karena satu tagihan.
 - README dan contoh tidak memakai `Idempotency-Key` dari pesanan dan nominal saja, karena key itu memutar ulang sesi
   yang sudah kedaluwarsa selama 24 jam.
 - Callback secret dengan baris baru di akhir (misalnya dari `echo ... | vercel env add`) tidak lagi lolos

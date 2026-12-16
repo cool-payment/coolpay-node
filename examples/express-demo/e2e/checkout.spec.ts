@@ -41,6 +41,7 @@ interface DemoOrder {
   reference: string | null;
   method: string | null;
   confirmed_by: string | null;
+  notes: string[];
 }
 interface CallbackLogEntry {
   verified: boolean;
@@ -284,4 +285,32 @@ test('a verified callback with another merchant code is still applied, with a co
 
   const paid = (await (await request.get(`/api/orders/${order.id}`)).json()) as DemoOrder;
   expect(paid).toMatchObject({ status: 'paid', reference, method: 'VA_BCA', confirmed_by: 'callback' });
+});
+
+test('a failed or expired bill is a note only: the order stays payable and another bill can still pay it', async ({ request }) => {
+  // payment.failed and payment.expired are per bill: the customer can pick another method in the same session.
+  const order = (await (await request.post('/api/orders')).json()) as DemoOrder;
+  const run = Date.now().toString(36).toUpperCase();
+  const secret = env.COOLPAY_CALLBACK_SECRET!;
+  const ended: Array<[event: string, status: string, reference: string]> = [
+    ['payment.failed', 'FAILED', `TEST-${run}-F`],
+    ['payment.expired', 'EXPIRED', `TEST-${run}-E`],
+  ];
+  for (const [event, status, reference] of ended) {
+    const res = await sendCallback(request, paymentBody(order.merchant_ref, reference, { event, status, paid_at: null }), secret);
+    expect(res.status(), event).toBe(200);
+    expect(await res.json(), event).toEqual({ received: true });
+  }
+  const stillPayable = (await (await request.get(`/api/orders/${order.id}`)).json()) as DemoOrder;
+  expect(stillPayable).toMatchObject({ status: 'pending', reference: null, confirmed_by: null });
+  expect(stillPayable.notes).toHaveLength(2);
+  expect(stillPayable.notes[0]).toContain(`payment.failed for bill ${ended[0]![2]}`);
+  expect(stillPayable.notes[1]).toContain(`payment.expired for bill ${ended[1]![2]}`);
+  expect(stillPayable.notes.join(' ')).toContain('stays payable');
+
+  // Another bill of the same order (another method) pays it.
+  const paidBy = `TEST-${run}-P`;
+  expect((await sendCallback(request, paymentBody(order.merchant_ref, paidBy, { method: 'QRIS' }), secret)).status()).toBe(200);
+  const paid = (await (await request.get(`/api/orders/${order.id}`)).json()) as DemoOrder;
+  expect(paid).toMatchObject({ status: 'paid', reference: paidBy, method: 'QRIS', confirmed_by: 'callback' });
 });

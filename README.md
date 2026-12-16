@@ -147,7 +147,8 @@ app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '64
       break;
     case 'payment.failed':    // status FAILED
     case 'payment.expired':   // status EXPIRED
-      await markUnpaidUnlessAlreadyPaid(event.merchant_ref, event.reference);
+      // Per tagihan, bukan per pesanan: cukup catat. Pesanan tetap bisa dibayar sampai expires_at sesinya.
+      await noteEndedBill(event.merchant_ref, event.reference);
       break;
     case 'withdrawal.completed': // penarikan saldo sudah ditransfer (hanya live)
       await noteWithdrawal(event.reference, event.payment_number, event.transfer_amount);
@@ -271,6 +272,13 @@ runtime lain (Node.js 18, edge runtime). Hasilnya sama persis dan semua fungsi t
 `withdrawal.completed` (`COMPLETED`). Pembayaran dari link pembayaran menambahkan `payment_link_id` dan
 `payment_link_code`; pembayaran ke kode pembayaran terbuka menambahkan `payment_type: "open"` dan `parent_reference`.
 
+`payment.failed` dan `payment.expired` berlaku untuk satu **tagihan** (`reference`), bukan untuk pesanan. Dalam satu
+sesi checkout pelanggan bisa memilih metode lain setelah tagihan pertama gagal atau kedaluwarsa (misalnya QRIS yang
+habis waktunya sebelum sesinya), dan pembayaran berikutnya datang sebagai `payment.succeeded` dengan `reference` lain
+dan `merchant_ref` yang sama. Jadi catat event itu saja: pesanan tetap bisa dibayar sampai `expires_at` sesinya.
+Jangan batalkan pesanan atau kembalikan stok karena satu tagihan gagal atau kedaluwarsa. Batalkan hanya bila semua
+sesi pesanan itu sudah berakhir (`expires_at` tersimpan sudah lewat dan dipastikan lewat cek status).
+
 `withdrawal.completed` dikirim saat penarikan saldo Anda sudah ditransfer ke rekening:
 
 ```json
@@ -316,6 +324,8 @@ bisa menambah event baru.
   diketik.
 - Cocokkan `merchant_ref` dan `amount` (bukan `total_paid`) dengan pesanan Anda sebelum menandai lunas.
 - Proses sekali per pasangan (`reference`, `status`). Callback yang sama bisa datang lebih dari sekali.
+- `payment.failed` dan `payment.expired` hanya menjadi catatan pada pesanan, karena berlaku per tagihan: pesanan tetap
+  bisa dibayar dengan metode lain sampai `expires_at` sesinya, dan tidak pernah dibatalkan karena satu tagihan.
 - Setelah `payment.succeeded` untuk satu pesanan, abaikan `payment.failed` atau `payment.expired` yang datang
   kemudian. Pembayaran yang terlambat tetap menang, dan callback lama bisa tiba setelah yang baru.
 - Satu sesi checkout bisa punya beberapa tagihan (pelanggan ganti metode), masing-masing dengan `reference` sendiri.
@@ -532,7 +542,8 @@ raw body untuk kedua mode, dan status pesanan yang hanya berubah menjadi Lunas d
 yang sama membayar pesanan itu lewat popup dan Simulator pembayaran di dashboard, lalu memeriksa bahwa callback palsu
 dijawab `401` dan callback sah yang tidak boleh menyentuh pesanan (mode lain, field `sandbox` yang tidak sesuai,
 pesanan tidak dikenal) dijawab `200` tanpa mengubah pesanan. Uji yang sama memastikan callback dengan
-`merchant_code` lain tetap diproses dengan peringatan.
+`merchant_code` lain tetap diproses dengan peringatan, dan tagihan yang gagal atau kedaluwarsa hanya menjadi catatan
+sehingga pesanan masih bisa dibayar dengan tagihan lain.
 
 ```bash
 npm run build                      # di root repo, karena contoh memakai paket ini dari folder lokal
