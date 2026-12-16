@@ -368,7 +368,9 @@ Untuk `POST` lain, pakai pola yang sama: key berisi nomor percobaan yang Anda na
   klik ganda pelanggan.
 - Key yang sama dengan body yang sama mengembalikan jawaban pertama (sesi yang sama, token yang sama) selama 24 jam,
   walaupun sesi itu sudah kedaluwarsa.
-- Key yang sama dengan body berbeda ditolak `422 validation`. Bila nominal pesanan berubah, pakai key baru (`forOrder`
+- Key yang sama dengan body berbeda ditolak `422 validation` tanpa daftar field, dan
+  `err.isIdempotencyKeyReused()` bernilai `true`. Key itu tidak akan pernah berhasil lagi selama 24 jam: kirim ulang
+  dengan key baru, misalnya nomor percobaan berikutnya. Bila nominal pesanan berubah, pakai key baru (`forOrder`
   memasukkan nominal ke key).
 - Jika Anda menerima `CoolPayConflictError` (`409`) karena key yang sama masih diproses, ulangi panggilan yang sama
   dengan key yang **sama** setelah `retryAfter` detik. Anda akan menerima hasil permintaan pertama, bukan sesi kedua.
@@ -394,7 +396,7 @@ Semua error dari panggilan API adalah turunan `CoolPayError`.
 | `CoolPayNotFoundError` | `404` |
 | `CoolPayConflictError` | `409`, dengan `retryAfter` bila ada |
 | `CoolPayGoneError` | `410`, misalnya `checkout_session_closed` |
-| `CoolPayValidationError` | `422`: `validation`, `amount_mismatch`, `payment_method_unavailable`, dan sejenisnya |
+| `CoolPayValidationError` | `422`: `validation`, `amount_mismatch`, `payment_method_unavailable`, dan sejenisnya. `isIdempotencyKeyReused()` bernilai `true` bila key sudah dipakai dengan body lain |
 | `CoolPayRateLimitError` | `429`, dengan `retryAfter` (detik) |
 | `CoolPayServerError` | `5xx`, dengan `retryAfter` bila ada |
 | `CoolPayConnectionError` | Tidak ada jawaban HTTP (DNS, koneksi putus) |

@@ -5,6 +5,7 @@ import {
   CoolPayApiError,
   CoolPayRateLimitError,
   CoolPayServerError,
+  CoolPayValidationError,
   buildCheckoutItems,
   type CheckoutSession,
   type CoolPayEvent,
@@ -118,6 +119,10 @@ export async function forOrder(stored: unknown): Promise<StoredCheckoutSession> 
 export function errors(err: unknown): number | null {
   if (err instanceof CoolPayRateLimitError) return err.retryAfter;
   if (err instanceof CoolPayServerError) return err.retryAfter;
+  if (err instanceof CoolPayValidationError) {
+    const reused: boolean = err.isIdempotencyKeyReused();
+    return reused ? 0 : err.status;
+  }
   if (err instanceof CoolPayApiError) {
     const code: string = err.code;
     const requestId: string | null = err.requestId;

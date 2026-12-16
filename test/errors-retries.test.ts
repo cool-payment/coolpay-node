@@ -60,6 +60,26 @@ describe('error mapping', () => {
     expect(String(error)).toBe(`${ErrorClass.name}: message for ${errorCode}`);
   });
 
+  it('recognises the refusal of a reused Idempotency-Key and nothing else', async () => {
+    const reused = 'This idempotency key was already used for a different request.';
+    const { fetch } = mockFetch([
+      // The answer of the dev stack (coolpay-be IDEMPOTENCY_KEY_REUSED): no details, only the message.
+      json(422, apiError(422, 'validation', reused)),
+      json(422, apiError(422, 'validation', 'Request validation failed', { details: { issues: [{ path: 'amount', message: 'Too small' }] } })),
+      json(422, apiError(422, 'amount_mismatch', 'Items do not add up', { details: { amount: 1 } })),
+      json(422, apiError(422, 'validation', 'Request validation failed', { details: { issues: [] } })),
+      json(422, apiError(422, 'validation', reused, { details: { issues: [{ path: '', message: reused }] } })),
+    ]);
+    const coolpay = new CoolPay(TEST_KEY, { fetch, maxRetries: 0 });
+    const answers: boolean[] = [];
+    for (let i = 0; i < 5; i++) {
+      const error = await coolpay.checkoutSessions.create(PARAMS, { idempotencyKey: 'order-1-10000-1' }).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(CoolPayValidationError);
+      answers.push((error as CoolPayValidationError).isIdempotencyKeyReused());
+    }
+    expect(answers).toEqual([true, false, false, false, false]);
+  });
+
   it('reads retryAfter from Retry-After on 429 and 409', async () => {
     const { fetch } = mockFetch([
       json(429, apiError(429, 'rate_limited', 'Too many requests'), { 'retry-after': '120' }),

@@ -86,10 +86,30 @@ export class CoolPayGoneError extends CoolPayApiError {
   }
 }
 
-/** 422: `validation`, `amount_mismatch`, `payment_method_unavailable`, `pjp_rejected`, and similar. */
+/**
+ * 422: `validation`, `amount_mismatch`, `payment_method_unavailable`, `pjp_rejected`, and similar. `validation` lists
+ * the fields in `details.issues`. `isIdempotencyKeyReused()` tells the refusal of an `Idempotency-Key` that was
+ * already used with another body.
+ */
 export class CoolPayValidationError extends CoolPayApiError {
   static {
     this.prototype.name = 'CoolPayValidationError';
+  }
+
+  /**
+   * Whether CoolPay refused the request because its `Idempotency-Key` was already used with another body in the last
+   * 24 hours. A create with that key can never succeed again: send the request with a new key (for example the next
+   * attempt number). CoolPay answers it as `validation` without field issues.
+   */
+  isIdempotencyKeyReused(): boolean {
+    const details = this.details;
+    const issues = details !== null && typeof details === 'object' ? (details as { issues?: unknown }).issues : undefined;
+    return (
+      this.status === 422 &&
+      this.code === 'validation' &&
+      !(Array.isArray(issues) && issues.length > 0) &&
+      /idempotency key was already used/i.test(this.message)
+    );
   }
 }
 

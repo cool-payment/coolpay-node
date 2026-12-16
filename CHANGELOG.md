@@ -18,6 +18,8 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   `5xx` dengan backoff, `timeoutMs` dan `AbortSignal` per panggilan. `Retry-After` ditunggu paling lama 10 detik
   (`MAX_RETRY_AFTER_SECONDS`); yang lebih lama langsung dilempar dengan `retryAfter`.
 - Kelas error per status HTTP dengan `code`, `details`, `requestId`, dan `retryAfter` (`409`, `429`, `5xx`).
+  `CoolPayValidationError.isIdempotencyKeyReused()` mengenali penolakan `Idempotency-Key` yang sudah dipakai dengan
+  body lain.
 - Verifikasi callback: `constructEvent` menerima satu callback secret atau daftar secret (sandbox dan live), `verify`
   memberi mode secret yang cocok, `secretMode` dan `eventMode` memberi mode sebuah secret dan sebuah callback, serta
   `verifySignature` dan `generateTestHeader`. Semua secret diperiksa dengan perbandingan waktu konstan. HMAC memakai
