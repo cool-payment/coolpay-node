@@ -11,6 +11,8 @@ import {
   CoolPayTimeoutError,
   CoolPayValidationError,
   constructEvent,
+  eventMode,
+  verify,
   verifySignature,
 } from '@coolpay-id/node';
 
@@ -65,14 +67,21 @@ assert.ok(aborted instanceof CoolPayAbortError);
 
 // Webhooks: the portable HMAC against node:crypto, as coolpay-be signs.
 const secret = 'cp_test_whsec_runtimeSmoke';
+const liveSecret = 'cp_live_whsec_runtimeSmoke';
 for (let i = 0; i < 50; i++) {
-  const body = JSON.stringify({ event: 'payment.succeeded', reference: `TEST-${i}`, note: randomBytes(i * 7).toString('base64') });
+  const body = JSON.stringify({ event: 'payment.succeeded', reference: `TEST-${i}`, status: 'PAID', sandbox: true, note: randomBytes(i * 7).toString('base64') });
   const header = `sha256=${createHmac('sha256', secret).update(body, 'utf8').digest('hex')}`;
   assert.equal(verifySignature(body, header, secret), true);
   assert.equal(verifySignature(Buffer.from(body), header, secret), true);
   assert.equal(verifySignature(body + ' ', header, secret), false);
   assert.equal(constructEvent(body, header, secret).reference, `TEST-${i}`);
+  // Both modes' secrets: the sandbox one verifies, and the body agrees with it.
+  const event = constructEvent(body, header, [liveSecret, secret]);
+  assert.equal(verify(body, header, [liveSecret, secret]), 'sandbox');
+  assert.equal(eventMode(event), 'sandbox');
+  assert.equal(verify(body + ' ', header, [liveSecret, secret]), null);
 }
 assert.throws(() => constructEvent('{}', 'sha256=00', secret), CoolPaySignatureError);
+assert.throws(() => constructEvent('{}', 'sha256=00', ['', undefined]), TypeError);
 
 console.log(`runtime ok on Node.js ${process.versions.node} (globalThis.crypto ${typeof globalThis.crypto?.randomUUID === 'function' ? 'present' : 'absent: node:crypto fallback'})`);

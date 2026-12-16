@@ -21,12 +21,15 @@ export type { CoolPayApiErrorInit, SignatureFailureReason } from './errors.js';
 export {
   constructEvent,
   EVENT_HEADER,
+  eventMode,
   generateTestHeader,
+  secretMode,
   SIGNATURE_HEADER,
+  verify,
   verifySignature,
   webhooks,
 } from './webhooks.js';
-export type { RawBody } from './webhooks.js';
+export type { CallbackSecrets, RawBody } from './webhooks.js';
 export { buildCheckoutItems } from './items.js';
 export { VERSION } from './version.js';
 export type * from './types.js';

@@ -6,10 +6,15 @@ import {
   CoolPay,
   CoolPayError,
   CoolPaySignatureError,
+  eventMode,
   generateTestHeader,
+  secretMode,
+  verify,
   verifySignature,
   webhooks,
+  type CallbackSecrets,
   type CoolPayEvent,
+  type Mode,
 } from '../src/index.js';
 
 // Produced by coolpay-be's own `paymentCallbackBody` and `signCallback`
@@ -47,6 +52,9 @@ describe('verifySignature', () => {
   it('is the same function as CoolPay.webhooks and the webhooks export', () => {
     expect(CoolPay.webhooks.verifySignature).toBe(verifySignature);
     expect(webhooks.constructEvent).toBe(constructEvent);
+    expect(CoolPay.webhooks.verify).toBe(verify);
+    expect(CoolPay.webhooks.secretMode).toBe(secretMode);
+    expect(CoolPay.webhooks.eventMode).toBe(eventMode);
     expect(CoolPay.webhooks.SIGNATURE_HEADER).toBe('X-CoolPay-Signature');
   });
 
@@ -143,13 +151,196 @@ describe('constructEvent', () => {
   it('refuses a signed body that is not a CoolPay event', () => {
     const notJson = 'not json';
     expect(() => constructEvent(notJson, generateTestHeader(notJson, BE_SECRET), BE_SECRET)).toThrow(/not valid JSON/);
-    const array = '[1,2]';
-    expect(() => constructEvent(array, generateTestHeader(array, BE_SECRET), BE_SECRET)).toThrow(/not a CoolPay event/);
+    for (const body of ['[1,2]', 'null', '"payment.succeeded"', '{}']) {
+      expect(() => constructEvent(body, generateTestHeader(body, BE_SECRET), BE_SECRET), body).toThrow(/not a CoolPay event/);
+    }
+    for (const field of ['event', 'reference', 'status']) {
+      const parsed = JSON.parse(BE_BODY) as Record<string, unknown>;
+      for (const value of [undefined, '', 7]) {
+        const body = JSON.stringify({ ...parsed, [field]: value });
+        const run = () => constructEvent(body, generateTestHeader(body, BE_SECRET), BE_SECRET);
+        expect(run, `${field}=${String(value)}`).toThrow(CoolPayError);
+        expect(run, `${field}=${String(value)}`).toThrow(`it has no "${field}"`);
+      }
+    }
   });
 
   it('generateTestHeader signs exactly like coolpay-be', () => {
     expect(generateTestHeader(BE_BODY, BE_SECRET)).toBe(BE_HEADER);
     expect(generateTestHeader(Buffer.from(BE_UNICODE_BODY), BE_SECRET)).toBe(BE_UNICODE_HEADER);
+  });
+});
+
+const LIVE_SECRET = 'cp_live_whsec_unit-test-live-secret-not-real';
+const LIVE_BODY = BE_BODY.replace('"TEST-0007"', '"LIVE-0007"').replace('"sandbox":true', '"sandbox":false');
+
+describe('callback secrets of both modes', () => {
+  const both = [BE_SECRET, LIVE_SECRET];
+
+  it('constructEvent accepts a body signed by any secret in the list', () => {
+    expect(constructEvent(BE_BODY, BE_HEADER, both).reference).toBe('TEST-0007');
+    expect(constructEvent(LIVE_BODY, signCallback(LIVE_BODY, LIVE_SECRET), both).reference).toBe('LIVE-0007');
+    expect(constructEvent(LIVE_BODY, signCallback(LIVE_BODY, LIVE_SECRET), [LIVE_SECRET]).reference).toBe('LIVE-0007');
+  });
+
+  it('constructEvent refuses a body no secret in the list signed, naming how many were tried', () => {
+    const forged = signCallback(BE_BODY, 'cp_test_whsec_someone-else');
+    let error: unknown;
+    try {
+      constructEvent(BE_BODY, forged, both);
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(CoolPaySignatureError);
+    expect((error as CoolPaySignatureError).reason).toBe('mismatch');
+    expect((error as Error).message).toContain('any of the 2 callback secrets');
+    expect((error as Error).message).not.toContain(BE_SECRET);
+    expect((error as Error).message).not.toContain(LIVE_SECRET);
+    // A live body signed with the sandbox secret is still refused by a live-only list.
+    expect(() => constructEvent(BE_BODY, BE_HEADER, [LIVE_SECRET])).toThrow(CoolPaySignatureError);
+  });
+
+  it('skips empty, null, and undefined entries, so both environment variables can be passed as they are', () => {
+    const secrets: CallbackSecrets = ['', BE_SECRET, undefined, null];
+    expect(constructEvent(BE_BODY, BE_HEADER, secrets).reference).toBe('TEST-0007');
+    expect(verify(BE_BODY, BE_HEADER, secrets)).toBe('sandbox');
+    expect(verify(BE_BODY, BE_HEADER, [undefined, BE_SECRET])).toBe('sandbox');
+  });
+
+  it.each([
+    ['an empty string', ''],
+    ['an empty list', []],
+    ['a list of empty entries', ['', undefined, null]],
+    ['undefined', undefined as unknown as string],
+    ['null', null as unknown as string],
+  ])('treats %s as a configuration error, not as a bad signature', (_label, secrets) => {
+    for (const run of [() => constructEvent(BE_BODY, BE_HEADER, secrets), () => verify(BE_BODY, BE_HEADER, secrets)]) {
+      expect(run).toThrow(TypeError);
+      expect(run).toThrow(/no callback secret is configured/);
+      expect(run).not.toThrow(CoolPaySignatureError);
+    }
+  });
+
+  it('refuses a list entry that is not a string or is a secret API key', () => {
+    expect(() => constructEvent(BE_BODY, BE_HEADER, [BE_SECRET, 7 as unknown as string])).toThrow(/string or a list of strings/);
+    expect(() => constructEvent(BE_BODY, BE_HEADER, [BE_SECRET, 'cp_live_sk_abc'])).toThrow(/secret API key/);
+  });
+
+  it('verify returns the mode of the secret that signed the body, in any order', () => {
+    const liveHeader = signCallback(LIVE_BODY, LIVE_SECRET);
+    expect(verify(BE_BODY, BE_HEADER, both)).toBe('sandbox');
+    expect(verify(BE_BODY, BE_HEADER, [...both].reverse())).toBe('sandbox');
+    expect(verify(LIVE_BODY, liveHeader, both)).toBe('live');
+    expect(verify(LIVE_BODY, liveHeader, [...both].reverse())).toBe('live');
+    expect(verify(Buffer.from(LIVE_BODY), liveHeader, LIVE_SECRET)).toBe('live');
+  });
+
+  it.each([
+    ['a wrong signature', `sha256=${'0'.repeat(64)}`],
+    ['a missing header', undefined],
+    ['an empty header', ''],
+    ['a malformed header', 'sha256=abc'],
+  ])('verify returns null for %s', (_label, header) => {
+    expect(verify(BE_BODY, header, both)).toBeNull();
+  });
+
+  it('verify refuses a secret whose mode cannot be told, even when another secret matches', () => {
+    for (const secrets of [[BE_SECRET, 'my-own-secret'], ['whsec_abc'], [BE_SECRET, 'cp_live_whsec_']]) {
+      expect(() => verify(BE_BODY, BE_HEADER, secrets)).toThrow(/cp_test_whsec_ \(sandbox\) or cp_live_whsec_ \(live\)/);
+    }
+  });
+
+  it('verifySignature keeps working with one secret', () => {
+    expect(verifySignature(BE_BODY, BE_HEADER, BE_SECRET)).toBe(true);
+    expect(verifySignature(BE_BODY, BE_HEADER, LIVE_SECRET)).toBe(false);
+    expect(verifySignature(LIVE_BODY, signCallback(LIVE_BODY, LIVE_SECRET), LIVE_SECRET)).toBe(true);
+  });
+});
+
+describe('secretMode and eventMode', () => {
+  it.each([
+    ['cp_test_whsec_abc', 'sandbox'],
+    ['cp_live_whsec_abc', 'live'],
+    ['  cp_live_whsec_abc\n', 'live'],
+    ['cp_test_whsec_', null],
+    ['cp_live_whsec_', null],
+    ['cp_test_sk_abc', null],
+    ['cp_live_sk_abc', null],
+    ['whsec_abc', null],
+    ['', null],
+    [undefined, null],
+  ] as const)('secretMode(%j) is %j', (secret, mode) => {
+    expect(secretMode(secret as string)).toBe(mode);
+  });
+
+  it.each([
+    [{ sandbox: true }, 'sandbox'],
+    [{ sandbox: false }, 'live'],
+    [{}, null],
+    [{ sandbox: 'true' }, null],
+    [{ sandbox: 1 }, null],
+    [{ sandbox: null }, null],
+    [null, null],
+    [undefined, null],
+  ] as const)('eventMode(%j) is %j', (event, mode) => {
+    expect(eventMode(event)).toBe(mode);
+  });
+
+  it('eventMode reads the flag of a typed event', () => {
+    expect(eventMode(constructEvent(BE_BODY, BE_HEADER, BE_SECRET))).toBe('sandbox');
+    expectTypeOf(eventMode).returns.toEqualTypeOf<Mode | null>();
+  });
+});
+
+describe('the documented callback pattern', () => {
+  type Outcome = 401 | 'other_mode' | 'mode_mismatch' | 'process';
+
+  /** The README's handler, without the order lookup. */
+  function handle(rawBody: string, header: string | undefined, secrets: CallbackSecrets, activeMode: Mode): Outcome {
+    let event: CoolPayEvent;
+    try {
+      event = constructEvent(rawBody, header, secrets);
+    } catch (err) {
+      if (err instanceof CoolPaySignatureError) return 401;
+      throw err;
+    }
+    const mode = verify(rawBody, header, secrets);
+    if (mode !== activeMode) return 'other_mode';
+    if (eventMode(event) !== mode) return 'mode_mismatch';
+    return 'process';
+  }
+
+  const sandboxBody = (sandbox: unknown) => BE_BODY.replace('"sandbox":true', `"sandbox":${JSON.stringify(sandbox)}`);
+
+  it('processes a sandbox callback in sandbox mode', () => {
+    expect(handle(BE_BODY, BE_HEADER, [BE_SECRET, LIVE_SECRET], 'sandbox')).toBe('process');
+    expect(handle(BE_BODY, BE_HEADER, [BE_SECRET], 'sandbox')).toBe('process');
+  });
+
+  it('ignores (200) a sandbox callback while the shop runs live, instead of refusing it', () => {
+    expect(handle(BE_BODY, BE_HEADER, [LIVE_SECRET, BE_SECRET], 'live')).toBe('other_mode');
+  });
+
+  it('ignores (200) a live callback while the shop runs in sandbox', () => {
+    expect(handle(LIVE_BODY, signCallback(LIVE_BODY, LIVE_SECRET), [BE_SECRET, LIVE_SECRET], 'sandbox')).toBe('other_mode');
+  });
+
+  it('ignores a body whose sandbox flag disagrees with the secret that signed it', () => {
+    // Signed with the sandbox secret but claims to be live: never let it mark a live order paid.
+    for (const flag of [false, null, 'true', undefined]) {
+      const body = flag === undefined ? BE_BODY.replace(',"sandbox":true', '') : sandboxBody(flag);
+      expect(handle(body, signCallback(body, BE_SECRET), [BE_SECRET, LIVE_SECRET], 'sandbox'), String(flag)).toBe('mode_mismatch');
+    }
+    // Signed with the live secret but claims to be a sandbox payment.
+    const liveSigned = sandboxBody(true).replace('"TEST-0007"', '"LIVE-0008"');
+    expect(handle(liveSigned, signCallback(liveSigned, LIVE_SECRET), [LIVE_SECRET, BE_SECRET], 'live')).toBe('mode_mismatch');
+  });
+
+  it('answers 401 only when no secret verifies', () => {
+    expect(handle(BE_BODY, signCallback(BE_BODY, 'cp_test_whsec_forged'), [BE_SECRET, LIVE_SECRET], 'sandbox')).toBe(401);
+    expect(handle(BE_BODY, undefined, [BE_SECRET, LIVE_SECRET], 'sandbox')).toBe(401);
+    // Without the other mode's secret a live callback is refused: the reason to configure both.
+    expect(handle(LIVE_BODY, signCallback(LIVE_BODY, LIVE_SECRET), [BE_SECRET], 'sandbox')).toBe(401);
   });
 });
 

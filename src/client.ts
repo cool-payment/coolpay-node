@@ -234,7 +234,10 @@ function toApiError(result: AttemptResult): { error: CoolPayApiError; retryAfter
  * ```
  */
 export class CoolPay {
-  /** Callback signature verification: `CoolPay.webhooks.constructEvent(rawBody, header, secret)`. */
+  /**
+   * Callback verification: `CoolPay.webhooks.constructEvent(rawBody, header, [sandboxSecret, liveSecret])`, then
+   * `CoolPay.webhooks.verify(...)` for the mode of the secret that signed it.
+   */
   static readonly webhooks = webhooks;
   static readonly VERSION = VERSION;
 
