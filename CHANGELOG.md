@@ -12,7 +12,9 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 - `checkoutSessions.forOrder` dan `checkoutSessions.reusable`: satu sesi checkout per pesanan, dipakai lagi selama
   nominal dan mode sama dan sisa waktunya minimal 20 menit, selain itu sesi baru dengan `Idempotency-Key`
   `<awalan>-<ID pesanan>-<nominal>-<percobaan berikutnya>`. `amount` dan `attempt` yang tersimpan boleh berupa teks
-  angka, dan nomor percobaan tersimpan tetap dipakai walaupun bagian lain data sesi rusak.
+  angka, dan nomor percobaan tersimpan tetap dipakai walaupun bagian lain data sesi rusak. Nomor percobaan naik
+  sendiri, paling banyak lima key per panggilan (`CheckoutSessions.MAX_TRIES`), bila CoolPay menolak key yang sudah
+  dipakai dengan isi lain atau mengembalikan sesi yang sudah kedaluwarsa, supaya pesanan tidak macet 24 jam.
 - Mode `sandbox` atau `live` dari awalan kunci (`cp_test_sk_`, `cp_live_sk_`); kunci lain ditolak tanpa
   menampilkan nilainya.
 - `Idempotency-Key` di setiap `POST` (UUID acak bila tidak diisi), retry untuk error jaringan, timeout, `429`, dan

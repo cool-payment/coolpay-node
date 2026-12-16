@@ -5,10 +5,12 @@ import {
   CheckoutSessions,
   CoolPay,
   CoolPayAbortError,
+  CoolPayConflictError,
   CoolPayServerError,
+  CoolPayValidationError,
   type StoredCheckoutSession,
 } from '../src/index.js';
-import { json, LIVE_KEY, mockFetch, SESSION, TEST_KEY } from './helpers.js';
+import { apiError, json, LIVE_KEY, mockFetch, SESSION, TEST_KEY } from './helpers.js';
 
 const NOW = Date.parse('2026-12-16T10:00:00.000Z');
 const PARAMS = {
@@ -37,6 +39,14 @@ function stored(minutes: number, extra: Partial<Record<keyof StoredCheckoutSessi
 /** The API answer for a new session, expiring an hour after NOW. */
 const created = (id = 'sess_new') =>
   json(201, { ...SESSION, id, token: `tok_${id}`, expires_at: new Date(NOW + 3_600_000).toISOString() });
+
+/** The API answer for a session replayed from an earlier request with the same key, expired `minutes` ago. */
+const replayed = (minutes: number, id = 'sess_old') =>
+  json(201, { ...SESSION, id, token: `tok_${id}`, expires_at: new Date(NOW - minutes * 60_000).toISOString() });
+
+/** coolpay-be's answer for a key used with another body: 422 validation without details. */
+const keyReused = () =>
+  json(422, apiError(422, 'validation', 'This idempotency key was already used for a different request.'));
 
 function setup(key = TEST_KEY, steps = [created()]) {
   const mock = mockFetch(steps);
@@ -109,7 +119,8 @@ describe('checkoutSessions.forOrder', () => {
   it('creates a new session when the key mode changed', async () => {
     vi.useFakeTimers({ now: NOW });
     // Stored by a sandbox key, read by a live one.
-    const { coolpay, calls } = setup(LIVE_KEY, [json(201, { ...SESSION, id: 'sess_live', mode: 'live' })]);
+    const live = { ...SESSION, id: 'sess_live', mode: 'live', expires_at: new Date(NOW + 3_600_000).toISOString() };
+    const { coolpay, calls } = setup(LIVE_KEY, [json(201, live)]);
     const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, stored(50));
     expect(session).toMatchObject({ id: 'sess_live', mode: 'live', attempt: 2, reused: false });
     expect(calls).toHaveLength(1);
@@ -185,6 +196,74 @@ describe('checkoutSessions.forOrder', () => {
       'order-KS-0412-254500-1',
       'order-KS-0412-254500-2',
     ]);
+  });
+
+  it('moves to the next attempt when CoolPay refuses the key as used with another body', async () => {
+    vi.useFakeTimers({ now: NOW });
+    // Attempt 3 was created but its answer never stored; then the order changed at the same amount.
+    const { coolpay, calls } = setup(TEST_KEY, [keyReused(), created()]);
+    const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, stored(-5, { attempt: 2 }));
+    expect(session).toMatchObject({ id: 'sess_new', attempt: 4, reused: false });
+    expect(calls.map((call) => call.headers['idempotency-key'])).toEqual([
+      'order-KS-0412-254500-3',
+      'order-KS-0412-254500-4',
+    ]);
+    expect(calls[1]!.body).toEqual(calls[0]!.body);
+  });
+
+  it('passes the refusal on after MAX_TRIES keys in one call', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay, calls } = setup(TEST_KEY, Array.from({ length: 6 }, keyReused));
+    const error = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(CoolPayValidationError);
+    expect((error as CoolPayValidationError).isIdempotencyKeyReused()).toBe(true);
+    expect(CheckoutSessions.MAX_TRIES).toBe(5);
+    expect(calls.map((call) => call.headers['idempotency-key'])).toEqual(
+      [1, 2, 3, 4, 5].map((attempt) => `order-KS-0412-254500-${attempt}`),
+    );
+  });
+
+  it.each([
+    ['a validation error with field issues', json(422, apiError(422, 'validation', 'Request validation failed', { details: { issues: [{ path: 'items.0.qty', message: 'Too small' }] } })), CoolPayValidationError],
+    ['amount_mismatch', json(422, apiError(422, 'amount_mismatch', 'Items do not add up', { details: { amount: 254500 } })), CoolPayValidationError],
+    ['a conflict while the first request still runs', json(409, apiError(409, 'conflict', 'A request with this idempotency key is still being processed.')), CoolPayConflictError],
+  ] as const)('does not move to the next attempt for %s', async (_label, step, ErrorClass) => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay, calls } = setup(TEST_KEY, [step, created()]);
+    const error = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, null, { maxRetries: 0 }).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ErrorClass);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('moves to the next attempt when CoolPay replays a session that already expired', async () => {
+    vi.useFakeTimers({ now: NOW });
+    // The stored attempt was lost, so attempt 1 is sent again and CoolPay replays its expired session.
+    const { coolpay, calls } = setup(TEST_KEY, [replayed(90), replayed(0, 'sess_old_2'), created()]);
+    const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, null);
+    expect(session).toMatchObject({ id: 'sess_new', attempt: 3, reused: false });
+    expect(calls.map((call) => call.headers['idempotency-key'])).toEqual([
+      'order-KS-0412-254500-1',
+      'order-KS-0412-254500-2',
+      'order-KS-0412-254500-3',
+    ]);
+  });
+
+  it('moves on through a refused key and a replayed session in one call', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay, calls } = setup(TEST_KEY, [keyReused(), replayed(30), created()]);
+    const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, stored(-1, { attempt: '7' }));
+    expect(session).toMatchObject({ id: 'sess_new', attempt: 10 });
+    expect(calls).toHaveLength(3);
+  });
+
+  it('hands out the fifth replayed session rather than calling CoolPay without end', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay, calls } = setup(TEST_KEY, Array.from({ length: 6 }, (_, i) => replayed(10, `sess_old_${i + 1}`)));
+    const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS);
+    expect(session).toMatchObject({ id: 'sess_old_5', attempt: 5, reused: false });
+    expect(calls).toHaveLength(5);
+    // The next call does not reuse it: it starts at attempt 6.
+    expect(coolpay.checkoutSessions.reusable(session, 254500)).toBe(false);
   });
 
   it('round-trips through JSON storage', async () => {

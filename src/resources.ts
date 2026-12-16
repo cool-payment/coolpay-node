@@ -1,4 +1,5 @@
 import type { PostRequestOptions, Requester, RequestOptions } from './client.js';
+import { CoolPayValidationError } from './errors.js';
 import type {
   CheckoutSession,
   CheckoutSessionCreateParams,
@@ -90,6 +91,15 @@ function whole(value: unknown): number | null {
   return typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
+/**
+ * Whether CoolPay answered with a session that is already over: a new session never is, so this is the replayed
+ * answer of an earlier request with the same key.
+ */
+function replayedExpired(session: CheckoutSession): boolean {
+  const expiresAt = Date.parse(String(session.expires_at));
+  return !Number.isNaN(expiresAt) && expiresAt <= Date.now();
+}
+
 /** The `attempt` of stored data, or `null` when there is none or it is not a positive whole number. */
 function storedAttempt(stored: unknown): number | null {
   return stored !== null && typeof stored === 'object' ? whole((stored as { attempt?: unknown }).attempt) : null;
@@ -101,6 +111,9 @@ export class CheckoutSessions {
    * and QRIS 15 minutes when the customer picks the method.
    */
   static readonly MIN_REMAINING_SECONDS = 1200;
+
+  /** Keys `forOrder()` tries per call before a refused key or a replayed expired session is passed on. */
+  static readonly MAX_TRIES = 5;
 
   readonly #request: Requester;
   readonly #mode: Mode;
@@ -131,6 +144,11 @@ export class CheckoutSessions {
    * `<keyPrefix>-<orderId>-<amount>-<attempt>`, the attempt one higher than the stored one, so an expired session
    * is never replayed and a double click while the request runs still gets one session.
    *
+   * The attempt also moves on, up to `MAX_TRIES` keys per call, when CoolPay refuses a key because it was used with
+   * another body (`CoolPayValidationError.isIdempotencyKeyReused()`: a session was created but its answer was never
+   * stored, then the order changed at the same amount), and when CoolPay replays a session that already expired (the
+   * stored attempt was lost). Other errors are passed on at once.
+   *
    * ```ts
    * const session = await coolpay.checkoutSessions.forOrder(order.number, params, order.coolpaySession);
    * await saveOrder({ ...order, coolpaySession: session });
@@ -142,6 +160,7 @@ export class CheckoutSessions {
    *   from storage as digit strings. Anything malformed is treated as no usable session, but its `attempt` still
    *   counts when it is a positive whole number: starting again at 1 would replay the first, possibly expired session.
    * @throws {TypeError} when `params.amount`, `orderId`, or `keyPrefix` is invalid, before any request.
+   * @throws {CoolPayValidationError} with `isIdempotencyKeyReused()` when `MAX_TRIES` keys in a row were refused.
    */
   async forOrder(
     orderId: string | number,
@@ -169,11 +188,23 @@ export class CheckoutSessions {
 
     // The stored attempt counts even when the rest of the stored data is unusable: starting again at 1 would replay
     // the first session of this order and amount, which may have expired.
-    const attempt = (storedAttempt(stored) ?? 0) + 1;
-    const session = await this.create(params_, {
-      ...requestOptions,
-      idempotencyKey: `${keyPrefix}-${order}-${amount}-${attempt}`,
-    });
+    let attempt = (storedAttempt(stored) ?? 0) + 1;
+    let session: CheckoutSession;
+    for (let tries = 1; ; tries++, attempt++) {
+      try {
+        session = await this.create(params_, {
+          ...requestOptions,
+          idempotencyKey: `${keyPrefix}-${order}-${amount}-${attempt}`,
+        });
+      } catch (err) {
+        // A key used with another body can never succeed again within 24 hours: try the next attempt number.
+        if (err instanceof CoolPayValidationError && err.isIdempotencyKeyReused() && tries < CheckoutSessions.MAX_TRIES) {
+          continue;
+        }
+        throw err;
+      }
+      if (tries >= CheckoutSessions.MAX_TRIES || !replayedExpired(session)) break;
+    }
     return {
       id: session.id,
       token: session.token,

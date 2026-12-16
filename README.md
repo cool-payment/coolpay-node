@@ -362,6 +362,11 @@ order.coolpaySession = session; // simpan sebagai JSON, berikan lagi sebagai sto
   `<keyPrefix>-<orderId>-<amount>-<attempt>`, `attempt` satu lebih tinggi dari yang tersimpan.
 - `orderId` dan `keyPrefix` berupa ASCII yang bisa dicetak tanpa spasi (1 sampai 120 dan 1 sampai 60 karakter), dan
   `params.amount` bilangan bulat positif; selain itu `TypeError` sebelum ada permintaan.
+- `forOrder` juga menaikkan nomor percobaan sendiri, paling banyak lima key per panggilan
+  (`CheckoutSessions.MAX_TRIES`), bila CoolPay menolak key karena sudah dipakai dengan isi lain
+  (`isIdempotencyKeyReused()`, misalnya sesi sebelumnya dibuat tetapi tidak sempat disimpan lalu isi pesanan berubah
+  dengan nominal sama) atau mengembalikan sesi lama yang sudah kedaluwarsa. Setelah lima penolakan, error itu
+  dilempar. Error lain, termasuk `422` lain, langsung dilempar tanpa mencoba key berikutnya.
 - `checkoutSessions.reusable(stored, amount)` menjawab pertanyaan yang sama tanpa permintaan.
 
 Untuk `POST` lain, pakai pola yang sama: key berisi nomor percobaan yang Anda naikkan untuk tagihan baru.
@@ -372,8 +377,8 @@ Untuk `POST` lain, pakai pola yang sama: key berisi nomor percobaan yang Anda na
   walaupun sesi itu sudah kedaluwarsa.
 - Key yang sama dengan body berbeda ditolak `422 validation` tanpa daftar field, dan
   `err.isIdempotencyKeyReused()` bernilai `true`. Key itu tidak akan pernah berhasil lagi selama 24 jam: kirim ulang
-  dengan key baru, misalnya nomor percobaan berikutnya. Bila nominal pesanan berubah, pakai key baru (`forOrder`
-  memasukkan nominal ke key).
+  dengan key baru, misalnya nomor percobaan berikutnya (`forOrder` melakukannya sendiri). Bila nominal pesanan
+  berubah, pakai key baru (`forOrder` memasukkan nominal ke key).
 - Jika Anda menerima `CoolPayConflictError` (`409`) karena key yang sama masih diproses, ulangi panggilan yang sama
   dengan key yang **sama** setelah `retryAfter` detik. Anda akan menerima hasil permintaan pertama, bukan sesi kedua.
 - Key: 1 sampai 255 karakter ASCII yang bisa dicetak, tanpa spasi di awal atau akhir.
