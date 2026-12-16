@@ -1,8 +1,11 @@
-// Synchronous HMAC-SHA256 in plain JavaScript (FIPS 180-4, RFC 2104).
+// Synchronous HMAC-SHA256 (FIPS 180-4, RFC 2104).
 //
 // Callback verification must be synchronous and must run on every runtime the SDK supports, including edge
-// runtimes where `node:crypto` is missing and Web Crypto only offers an async API. Callback bodies are small,
-// so a portable implementation is fast enough. It is tested against `node:crypto` and the RFC 4231 vectors.
+// runtimes where `node:crypto` is missing and Web Crypto only offers an async API. So there are two paths with
+// identical results: `node:crypto` where the runtime hands it out synchronously (`process.getBuiltinModule`:
+// Node.js 20.16+ and 22.3+, Bun, Deno), and a portable implementation in plain JavaScript everywhere else. The
+// bundle never imports `node:crypto` statically, so edge bundlers do not try to resolve it. Both paths are
+// tested against each other, against `node:crypto`, and against the RFC 4231 vectors.
 
 const K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
@@ -94,8 +97,8 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   return out;
 }
 
-/** HMAC-SHA256 of `message` with `key`, 32 bytes. */
-export function hmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array {
+/** HMAC-SHA256 of `message` with `key`, 32 bytes, in plain JavaScript. Runs on every runtime. */
+export function portableHmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array {
   const block = new Uint8Array(BLOCK_BYTES);
   block.set(key.length > BLOCK_BYTES ? sha256(key) : key);
   const inner = new Uint8Array(BLOCK_BYTES);
@@ -105,6 +108,47 @@ export function hmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array {
     outer[i] = block[i]! ^ 0x5c;
   }
   return sha256(concat(outer, sha256(concat(inner, message))));
+}
+
+interface NodeHmac {
+  update(data: Uint8Array): NodeHmac;
+  digest(): Uint8Array;
+}
+
+interface NodeCrypto {
+  createHmac(algorithm: 'sha256', key: Uint8Array): NodeHmac;
+}
+
+interface ProcessWithBuiltins {
+  getBuiltinModule?: (id: string) => unknown;
+}
+
+/** `undefined`: not looked up yet; `null`: this runtime has no synchronous `node:crypto`. */
+let nodeCrypto: NodeCrypto | null | undefined;
+
+function loadNodeCrypto(): NodeCrypto | null {
+  try {
+    const proc = (globalThis as { process?: ProcessWithBuiltins }).process;
+    const module = typeof proc?.getBuiltinModule === 'function' ? proc.getBuiltinModule('node:crypto') : undefined;
+    return module && typeof (module as Partial<NodeCrypto>).createHmac === 'function' ? (module as NodeCrypto) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * HMAC-SHA256 with `node:crypto`, or `null` when the runtime cannot load it synchronously (Node.js 18 and early
+ * 20, edge runtimes). Looked up once.
+ */
+export function nativeHmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array | null {
+  if (nodeCrypto === undefined) nodeCrypto = loadNodeCrypto();
+  if (nodeCrypto === null) return null;
+  return nodeCrypto.createHmac('sha256', key).update(message).digest();
+}
+
+/** HMAC-SHA256 of `message` with `key`, 32 bytes: `node:crypto` when available, otherwise plain JavaScript. */
+export function hmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array {
+  return nativeHmacSha256(key, message) ?? portableHmacSha256(key, message);
 }
 
 /** Compares two byte arrays in time that depends only on their length. */

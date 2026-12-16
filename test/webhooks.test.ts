@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import { hmacSha256, sha256, timingSafeEqual, toHex } from '../src/crypto.js';
+import { hmacSha256, nativeHmacSha256, portableHmacSha256, sha256, timingSafeEqual, toHex } from '../src/crypto.js';
 import {
   constructEvent,
   CoolPay,
@@ -403,7 +403,7 @@ describe('portable SHA-256 and HMAC', () => {
     for (let i = 0; i < 200; i++) {
       const key = randomBytes(i % 150);
       const body = randomBytes((i * 37) % 2000);
-      expect(toHex(hmacSha256(key, body))).toBe(createHmac('sha256', key).update(body).digest('hex'));
+      expect(toHex(portableHmacSha256(key, body))).toBe(createHmac('sha256', key).update(body).digest('hex'));
     }
   });
 
@@ -432,8 +432,26 @@ describe('portable SHA-256 and HMAC', () => {
       ).toString('hex'),
       '9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2',
     ],
-  ])('RFC 4231 vector %#', (keyHex, dataHex, expected) => {
-    expect(toHex(hmacSha256(Buffer.from(keyHex, 'hex'), Buffer.from(dataHex, 'hex')))).toBe(expected);
+  ])('RFC 4231 vector %#, on both paths', (keyHex, dataHex, expected) => {
+    const key = Buffer.from(keyHex, 'hex');
+    const data = Buffer.from(dataHex, 'hex');
+    expect(toHex(portableHmacSha256(key, data))).toBe(expected);
+    expect(toHex(nativeHmacSha256(key, data)!)).toBe(expected);
+    expect(toHex(hmacSha256(key, data))).toBe(expected);
+  });
+
+  it('the node:crypto path gives the same bytes as the portable path', () => {
+    for (let i = 0; i < 300; i++) {
+      const key = randomBytes(i % 160);
+      const body = randomBytes((i * 53) % 3000);
+      const portable = portableHmacSha256(key, body);
+      const native = nativeHmacSha256(key, body);
+      expect(native).not.toBeNull();
+      expect(toHex(native!)).toBe(toHex(portable));
+      expect(toHex(hmacSha256(key, body))).toBe(toHex(portable));
+    }
+    const big = randomBytes(1024 * 1024 + 5);
+    expect(toHex(nativeHmacSha256(Buffer.from('k'), big)!)).toBe(toHex(portableHmacSha256(Buffer.from('k'), big)));
   });
 
   it('timingSafeEqual compares length and every byte', () => {
