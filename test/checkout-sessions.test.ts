@@ -128,18 +128,63 @@ describe('checkoutSessions.forOrder', () => {
     ['no token', { ...stored(50), token: undefined }, 2],
     ['an empty id', { ...stored(50), id: '' }, 2],
     ['an expiry that is not a date', { ...stored(50), expires_at: 'tomorrow' }, 2],
-    ['an amount as text', { ...stored(50), amount: '254500' }, 2],
+    ['an amount with a leading zero', { ...stored(50), amount: '0254500' }, 2],
+    ['an amount with decimals', { ...stored(50), amount: '254500.00' }, 2],
     ['an unknown mode', { ...stored(50), mode: 'test' }, 2],
-    ['an attempt as text', { ...stored(50), attempt: '4' }, 1],
     ['attempt 0', { ...stored(50), attempt: 0 }, 1],
+    ['attempt "0"', { ...stored(50), attempt: '0' }, 1],
     ['a fractional attempt', { ...stored(50), attempt: 1.5 }, 1],
+    ['a negative attempt as text', { ...stored(50), attempt: '-4' }, 1],
+    ['an attempt with a leading zero', { ...stored(50), attempt: '04' }, 1],
+    ['an attempt with spaces', { ...stored(50), attempt: ' 4' }, 1],
+    ['an attempt above 2^53 - 1', { ...stored(50), attempt: 2 ** 53 }, 1],
+    ['an attempt above 2^53 - 1 as text', { ...stored(50), attempt: '9007199254740993' }, 1],
+    ['an attempt of 17 digits', { ...stored(50), attempt: '10000000000000000' }, 1],
     ['a later attempt without a token', { ...stored(50), attempt: 4, token: null }, 5],
+    ['a later attempt as text and nothing else', { attempt: '6' }, 7],
+    ['a later attempt as text and a broken amount', { ...stored(50), amount: 'n/a', attempt: '6' }, 7],
   ])('treats stored data with %s as no usable session (next attempt %i)', async (_label, value, attempt) => {
     vi.useFakeTimers({ now: NOW });
     const { coolpay, calls } = setup();
     const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, value);
     expect(session).toMatchObject({ id: 'sess_new', attempt, reused: false });
     expect(calls[0]!.headers['idempotency-key']).toBe(`order-KS-0412-254500-${attempt}`);
+  });
+
+  it('reuses a stored session whose amount and attempt came back as digit strings', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay, calls } = setup(TEST_KEY, []);
+    // A Redis hash, a key-value table, or a BIGINT column gives numbers back as text.
+    const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, stored(50, { amount: '254500', attempt: '3' }));
+    expect(session).toEqual({ ...stored(50), amount: 254500, attempt: 3, reused: true });
+    expect(calls).toHaveLength(0);
+    expect(coolpay.checkoutSessions.reusable(stored(50, { amount: '254500', attempt: '3' }), 254500)).toBe(true);
+    expect(coolpay.checkoutSessions.reusable(stored(50, { amount: '254501' }), 254500)).toBe(false);
+  });
+
+  it('counts a stored attempt given as text: attempt "3" and expired gives a key ending in -4', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay, calls } = setup();
+    // It used to restart at attempt 1, re-send `...-1`, and get the first (expired) session replayed.
+    const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, stored(-5, { amount: '254500', attempt: '3' }));
+    expect(session).toMatchObject({ id: 'sess_new', amount: 254500, attempt: 4, reused: false });
+    expect(calls[0]!.headers['idempotency-key']).toBe('order-KS-0412-254500-4');
+  });
+
+  it('round-trips through a store that keeps every field as text', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay, calls } = setup(TEST_KEY, [created('sess_1'), created('sess_2')]);
+    const first = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS);
+    const asText = (value: object) => Object.fromEntries(Object.entries(value).map(([key, field]) => [key, String(field)]));
+    vi.setSystemTime(NOW + 30 * 60_000);
+    expect(await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, asText(first))).toEqual({ ...first, reused: true });
+    vi.setSystemTime(NOW + 50 * 60_000);
+    const second = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, asText(first));
+    expect(second).toMatchObject({ id: 'sess_2', attempt: 2, reused: false });
+    expect(calls.map((call) => call.headers['idempotency-key'])).toEqual([
+      'order-KS-0412-254500-1',
+      'order-KS-0412-254500-2',
+    ]);
   });
 
   it('round-trips through JSON storage', async () => {

@@ -353,8 +353,10 @@ const session = await coolpay.checkoutSessions.forOrder(order.number, params, or
 order.coolpaySession = session; // simpan sebagai JSON, berikan lagi sebagai stored lain kali
 ```
 
-- `stored` adalah hasil `forOrder` sebelumnya untuk pesanan itu, atau `null`. Data yang tidak lengkap atau salah
-  bentuk dianggap tidak ada sesi (nomor percobaannya tetap dihitung bila berupa bilangan bulat positif).
+- `stored` adalah hasil `forOrder` sebelumnya untuk pesanan itu, atau `null`. `amount` dan `attempt` boleh kembali
+  sebagai teks angka (misalnya dari tabel key-value, hash Redis, atau kolom BIGINT). Data yang tidak lengkap atau
+  salah bentuk dianggap tidak ada sesi, tetapi nomor percobaan tersimpan tetap dipakai bila berupa bilangan bulat
+  positif: mulai lagi dari 1 akan memutar ulang sesi pertama yang mungkin sudah kedaluwarsa.
 - Sesi dipakai lagi (`reused: true`, tanpa memanggil CoolPay) bila nominal dan mode sama dan sisa waktunya minimal
   `CheckoutSessions.MIN_REMAINING_SECONDS` (1200 detik). Selain itu dibuat sesi baru dengan key
   `<keyPrefix>-<orderId>-<amount>-<attempt>`, `attempt` satu lebih tinggi dari yang tersimpan.

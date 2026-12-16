@@ -78,6 +78,22 @@ export interface ForOrderOptions extends RequestOptions {
 // Printable ASCII without spaces, so the Idempotency-Key stays within the API's 255 printable characters.
 const ORDER_ID_PATTERN = /^[\x21-\x7e]{1,120}$/;
 const KEY_PREFIX_PATTERN = /^[\x21-\x7e]{1,60}$/;
+// Up to 16 digits without a leading zero; Number.isSafeInteger() then refuses what is above 2^53 - 1.
+const WHOLE_NUMBER_TEXT = /^[1-9][0-9]{0,15}$/;
+
+/**
+ * A positive whole number given as a number or as a string of digits (key-value tables, Redis hashes, and BIGINT
+ * columns give numbers back as text), otherwise `null`. Unsafe integers are refused.
+ */
+function whole(value: unknown): number | null {
+  const number = typeof value === 'string' && WHOLE_NUMBER_TEXT.test(value) ? Number(value) : value;
+  return typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+/** The `attempt` of stored data, or `null` when there is none or it is not a positive whole number. */
+function storedAttempt(stored: unknown): number | null {
+  return stored !== null && typeof stored === 'object' ? whole((stored as { attempt?: unknown }).attempt) : null;
+}
 
 export class CheckoutSessions {
   /**
@@ -122,8 +138,9 @@ export class CheckoutSessions {
    * ```
    *
    * @param orderId Your order's identifier, 1 to 120 printable ASCII characters without spaces (or a whole number).
-   * @param stored What `forOrder` returned last time for this order, or `null`. Anything malformed is treated as no
-   *   usable session (its `attempt` still counts when it is a positive whole number).
+   * @param stored What `forOrder` returned last time for this order, or `null`. `amount` and `attempt` may come back
+   *   from storage as digit strings. Anything malformed is treated as no usable session, but its `attempt` still
+   *   counts when it is a positive whole number: starting again at 1 would replay the first, possibly expired session.
    * @throws {TypeError} when `params.amount`, `orderId`, or `keyPrefix` is invalid, before any request.
    */
   async forOrder(
@@ -146,12 +163,13 @@ export class CheckoutSessions {
     }
 
     if (this.reusable(stored, amount)) {
-      const { id, token, mode, expires_at, attempt } = stored as StoredCheckoutSession;
-      return { id, token, amount, mode, expires_at, attempt, reused: true };
+      const { id, token, mode, expires_at } = stored as StoredCheckoutSession;
+      return { id, token, amount, mode, expires_at, attempt: storedAttempt(stored)!, reused: true };
     }
 
-    const previous = stored !== null && typeof stored === 'object' ? (stored as { attempt?: unknown }).attempt : undefined;
-    const attempt = (typeof previous === 'number' && Number.isSafeInteger(previous) && previous > 0 ? previous : 0) + 1;
+    // The stored attempt counts even when the rest of the stored data is unusable: starting again at 1 would replay
+    // the first session of this order and amount, which may have expired.
+    const attempt = (storedAttempt(stored) ?? 0) + 1;
     const session = await this.create(params_, {
       ...requestOptions,
       idempotencyKey: `${keyPrefix}-${order}-${amount}-${attempt}`,
@@ -169,7 +187,7 @@ export class CheckoutSessions {
 
   /**
    * Whether a stored session can be shown again for this amount: well formed, the same amount and mode as this
-   * client, and at least `MIN_REMAINING_SECONDS` before `expires_at`.
+   * client, and at least `MIN_REMAINING_SECONDS` before `expires_at`. `amount` and `attempt` may be digit strings.
    */
   reusable(stored: unknown, amount: number): boolean {
     if (stored === null || typeof stored !== 'object') return false;
@@ -177,9 +195,7 @@ export class CheckoutSessions {
     for (const field of ['id', 'token', 'mode', 'expires_at']) {
       if (typeof record[field] !== 'string' || record[field] === '') return false;
     }
-    const attempt = record.attempt;
-    if (record.amount !== amount || record.mode !== this.#mode) return false;
-    if (typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1) return false;
+    if (whole(record.amount) !== amount || record.mode !== this.#mode || storedAttempt(record) === null) return false;
     const expiresAt = Date.parse(record.expires_at as string);
     if (Number.isNaN(expiresAt)) return false;
     return expiresAt - Date.now() >= CheckoutSessions.MIN_REMAINING_SECONDS * 1000;

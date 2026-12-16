@@ -11,7 +11,8 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   `retrieve`, dan `close`; `paymentLinks.create` dan `retrieve`; `paymentMethods.list` dan `fees`.
 - `checkoutSessions.forOrder` dan `checkoutSessions.reusable`: satu sesi checkout per pesanan, dipakai lagi selama
   nominal dan mode sama dan sisa waktunya minimal 20 menit, selain itu sesi baru dengan `Idempotency-Key`
-  `<awalan>-<ID pesanan>-<nominal>-<percobaan berikutnya>`.
+  `<awalan>-<ID pesanan>-<nominal>-<percobaan berikutnya>`. `amount` dan `attempt` yang tersimpan boleh berupa teks
+  angka, dan nomor percobaan tersimpan tetap dipakai walaupun bagian lain data sesi rusak.
 - Mode `sandbox` atau `live` dari awalan kunci (`cp_test_sk_`, `cp_live_sk_`); kunci lain ditolak tanpa
   menampilkan nilainya.
 - `Idempotency-Key` di setiap `POST` (UUID acak bila tidak diisi), retry untuk error jaringan, timeout, `429`, dan
