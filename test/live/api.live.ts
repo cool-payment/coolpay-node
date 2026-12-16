@@ -52,6 +52,7 @@ describe('live API', () => {
       .catch((err: unknown) => err);
     expect(other).toBeInstanceOf(CoolPayValidationError);
     expect((other as CoolPayValidationError).code).toBe('validation');
+    expect((other as CoolPayValidationError).isIdempotencyKeyReused()).toBe(true);
 
     const details = await coolpay.checkoutSessions.retrieve(first.id);
     expect(details).toMatchObject({ id: first.id, status: 'open', payment: null, merchant_ref: `${run}-S` });
@@ -83,6 +84,19 @@ describe('live API', () => {
     expect(error).toBeInstanceOf(CoolPayValidationError);
     expect(error).toMatchObject({ status: 422, code: 'amount_mismatch', details: { amount: 50000, items_total: 50000, shipping_fee: 1000 } });
     expect((error as CoolPayValidationError).requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect((error as CoolPayValidationError).isIdempotencyKeyReused()).toBe(false);
+  });
+
+  it('forOrder moves to the next attempt when the key was already used with another body', async () => {
+    // Attempt 1 was created but its answer never stored; then the order changed at the same amount.
+    const order = `${run}-R`;
+    const params = { merchant_ref: order, amount: 50000, items: [{ name: 'Kopi Gayo', qty: 1, price: 50000 }], expires_in: 3600 };
+    const lost = await coolpay.checkoutSessions.create(params, { idempotencyKey: `live-test-${order}-50000-1` });
+    const changed = { ...params, items: [{ name: 'Kopi Gayo giling', qty: 1, price: 50000 }] };
+    const session = await coolpay.checkoutSessions.forOrder(order, changed, null, { keyPrefix: 'live-test' });
+    expect(session).toMatchObject({ attempt: 2, reused: false, amount: 50000, mode: 'sandbox' });
+    expect(session.id).not.toBe(lost.id);
+    expect(await coolpay.checkoutSessions.retrieve(session.id)).toMatchObject({ status: 'open', merchant_ref: order });
   });
 
   it('creates and reads a direct VA bill, lists it, and refuses to close a closed bill', async () => {
