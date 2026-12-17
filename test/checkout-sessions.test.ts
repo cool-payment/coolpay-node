@@ -36,6 +36,13 @@ function stored(minutes: number, extra: Partial<Record<keyof StoredCheckoutSessi
   };
 }
 
+/** The `sessions` entry of a stored or created session. */
+const entry = (session: { id: string; mode: string; expires_at: string }) => ({
+  id: session.id,
+  mode: session.mode,
+  expires_at: session.expires_at,
+});
+
 /** The API answer for a new session, expiring an hour after NOW. */
 const created = (id = 'sess_new') =>
   json(201, { ...SESSION, id, token: `tok_${id}`, expires_at: new Date(NOW + 3_600_000).toISOString() });
@@ -70,6 +77,7 @@ describe('checkoutSessions.forOrder', () => {
       expires_at: new Date(NOW + 3_600_000).toISOString(),
       attempt: 1,
       reused: false,
+      sessions: [{ id: 'sess_new', mode: 'sandbox', expires_at: new Date(NOW + 3_600_000).toISOString() }],
     });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url.pathname).toBe('/v1/checkout/sessions');
@@ -81,7 +89,7 @@ describe('checkoutSessions.forOrder', () => {
     vi.useFakeTimers({ now: NOW });
     const { coolpay, calls } = setup(TEST_KEY, []);
     const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, stored(20));
-    expect(session).toEqual({ ...stored(20), reused: true });
+    expect(session).toEqual({ ...stored(20), reused: true, sessions: [entry(stored(20))] });
     expect(calls).toHaveLength(0);
     expect(CheckoutSessions.MIN_REMAINING_SECONDS).toBe(1200);
   });
@@ -167,7 +175,7 @@ describe('checkoutSessions.forOrder', () => {
     const { coolpay, calls } = setup(TEST_KEY, []);
     // A Redis hash, a key-value table, or a BIGINT column gives numbers back as text.
     const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, stored(50, { amount: '254500', attempt: '3' }));
-    expect(session).toEqual({ ...stored(50), amount: 254500, attempt: 3, reused: true });
+    expect(session).toEqual({ ...stored(50), amount: 254500, attempt: 3, reused: true, sessions: [entry(stored(50))] });
     expect(calls).toHaveLength(0);
     expect(coolpay.checkoutSessions.reusable(stored(50, { amount: '254500', attempt: '3' }), 254500)).toBe(true);
     expect(coolpay.checkoutSessions.reusable(stored(50, { amount: '254501' }), 254500)).toBe(false);
@@ -264,6 +272,116 @@ describe('checkoutSessions.forOrder', () => {
     expect(calls).toHaveLength(5);
     // The next call does not reuse it: it starts at attempt 6.
     expect(coolpay.checkoutSessions.reusable(session, 254500)).toBe(false);
+  });
+
+  it('keeps a replaced session in sessions, because its bills stay payable until its own expires_at', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const secondEnd = new Date(NOW + 101 * 60_000).toISOString();
+    const { coolpay, calls } = setup(TEST_KEY, [
+      created('sess_1'),
+      json(201, { ...SESSION, id: 'sess_2', token: 'tok_sess_2', expires_at: secondEnd }),
+    ]);
+    const first = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS);
+    vi.setSystemTime(NOW + 41 * 60_000); // sess_1 has 19 minutes left: replaced, still payable
+    const second = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, JSON.parse(JSON.stringify(first)));
+    const again = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, JSON.parse(JSON.stringify(second)));
+
+    const expected = [
+      { id: 'sess_1', mode: 'sandbox', expires_at: new Date(NOW + 3_600_000).toISOString() },
+      { id: 'sess_2', mode: 'sandbox', expires_at: secondEnd },
+    ];
+    expect(second).toMatchObject({ id: 'sess_2', attempt: 2, reused: false, sessions: expected });
+    expect(again).toMatchObject({ id: 'sess_2', reused: true, sessions: expected });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('allEnded() is true only when every known session has passed its expires_at', () => {
+    const { coolpay } = setup(TEST_KEY, []);
+    const sessions = coolpay.checkoutSessions;
+    const storedOrder = {
+      ...stored(120, { id: 'sess_2', attempt: '2', amount: '254500' }), // text digits as some stores give them back
+      sessions: [
+        { id: 'sess_1', mode: 'sandbox', expires_at: new Date(NOW + 60 * 60_000).toISOString() },
+        { id: 'sess_2', mode: 'sandbox', expires_at: new Date(NOW + 120 * 60_000).toISOString() },
+      ],
+    };
+    expect(sessions.allEnded(storedOrder, NOW)).toBe(false); // both open
+    expect(sessions.allEnded(storedOrder, NOW + 90 * 60_000)).toBe(false); // sess_1 ended, sess_2 still payable
+    expect(sessions.allEnded(storedOrder, NOW + 120 * 60_000)).toBe(true); // exactly at the last end
+    expect(sessions.allEnded(storedOrder, new Date(NOW + 121 * 60_000))).toBe(true);
+
+    // Nothing known, or an end that cannot be read: never "ended".
+    expect(sessions.allEnded(null, NOW)).toBe(false);
+    expect(sessions.allEnded(undefined, NOW)).toBe(false);
+    expect(sessions.allEnded({ sessions: [] }, NOW)).toBe(false);
+    expect(sessions.allEnded({ attempt: '6' }, NOW)).toBe(false);
+    expect(sessions.allEnded({ id: 'sess_x', expires_at: 'not a date' }, NOW + 1e12)).toBe(false);
+    expect(sessions.allEnded({ ...storedOrder, sessions: [...storedOrder.sessions, { id: 'sess_3', expires_at: 'soon' }] }, NOW + 1e12)).toBe(false);
+    expect(sessions.allEnded(storedOrder, Number.NaN)).toBe(false);
+    // Data stored before the list existed: the current session alone.
+    expect(sessions.allEnded(stored(-1), NOW)).toBe(true);
+    expect(sessions.allEnded(stored(1), NOW)).toBe(false);
+  });
+
+  it('allEnded() compares with the current time by default', () => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay } = setup(TEST_KEY, []);
+    expect(coolpay.checkoutSessions.allEnded(stored(1))).toBe(false);
+    vi.setSystemTime(NOW + 60_000);
+    expect(coolpay.checkoutSessions.allEnded(stored(1))).toBe(true);
+  });
+
+  it('keeps only the newest MAX_SESSIONS sessions', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const list = Array.from({ length: CheckoutSessions.MAX_SESSIONS }, (_, i) => ({
+      id: `sess_${i + 1}`,
+      mode: 'sandbox',
+      expires_at: new Date(NOW - 60 * 60_000).toISOString(),
+    }));
+    const { coolpay } = setup(TEST_KEY, [created('sess_21')]);
+    const next = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, {
+      ...stored(-60, { id: 'sess_20', attempt: 20 }),
+      sessions: list,
+    });
+    expect(CheckoutSessions.MAX_SESSIONS).toBe(20);
+    expect(next.sessions).toHaveLength(20);
+    expect(next.sessions[0]!.id).toBe('sess_2');
+    expect(next.sessions[19]!.id).toBe('sess_21');
+    expect(next.attempt).toBe(21);
+  });
+
+  it('accepts stored data without a sessions list and adds the stored session to the new list', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay } = setup();
+    const old = stored(10, { attempt: '3', amount: '254500' }); // stored before the list existed, digits as text
+    const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, old);
+    expect(session).toMatchObject({ id: 'sess_new', attempt: 4 });
+    expect(session.sessions).toEqual([entry(old), entry({ id: 'sess_new', mode: 'sandbox', expires_at: new Date(NOW + 3_600_000).toISOString() })]);
+  });
+
+  it('skips malformed entries of a stored sessions list and keeps each id once', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const { coolpay } = setup();
+    const old = {
+      ...stored(5),
+      sessions: [
+        null,
+        'sess_x',
+        { id: '', expires_at: 'x' },
+        { id: 'sess_a', expires_at: 7 },
+        { id: 'sess_b', mode: 'test', expires_at: '2026-12-16T09:00:00.000Z' },
+        { id: 'sess_stored', mode: 'sandbox', expires_at: '2026-12-16T09:30:00.000Z' },
+        { id: 'sess_b', mode: 'live', expires_at: '2026-12-16T09:45:00.000Z' },
+      ],
+    };
+    const session = await coolpay.checkoutSessions.forOrder('KS-0412', PARAMS, old);
+    expect(session.sessions.map((known) => [known.id, known.mode, known.expires_at])).toEqual([
+      ['sess_b', '', '2026-12-16T09:00:00.000Z'],
+      ['sess_stored', 'sandbox', '2026-12-16T09:30:00.000Z'],
+      ['sess_new', 'sandbox', new Date(NOW + 3_600_000).toISOString()],
+    ]);
+    // A stored sessions list that is not a list is ignored; the stored session still counts.
+    expect(coolpay.checkoutSessions.allEnded({ ...stored(-1), sessions: 'sess_1' }, NOW)).toBe(true);
   });
 
   it('round-trips through JSON storage', async () => {

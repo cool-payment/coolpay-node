@@ -9,6 +9,7 @@ import {
   buildCheckoutItems,
   type CheckoutSession,
   type CoolPayEvent,
+  type KnownCheckoutSession,
   type Mode,
   type OrderCheckoutSession,
   type StoredCheckoutSession,
@@ -107,8 +108,22 @@ export async function forOrder(stored: unknown): Promise<StoredCheckoutSession> 
   );
   const reused: boolean = session.reused;
   const attempt: number = session.attempt;
+  const sessions: KnownCheckoutSession[] = session.sessions;
+  const sessionMode: Mode | '' = sessions[0]!.mode;
+  // Older stored data may lack the list.
+  const storedList: KnownCheckoutSession[] | undefined = (session as StoredCheckoutSession).sessions;
+  const ended: boolean = coolpay.checkoutSessions.allEnded(stored);
+  const endedAt: boolean = coolpay.checkoutSessions.allEnded(session, new Date()) || coolpay.checkoutSessions.allEnded(null, 0);
+  const max: number = CheckoutSessions.MAX_SESSIONS;
+  // @ts-expect-error allEnded takes a Date or milliseconds
+  coolpay.checkoutSessions.allEnded(session, '2026-12-17');
   void reused;
   void attempt;
+  void sessionMode;
+  void storedList;
+  void ended;
+  void endedAt;
+  void max;
   // @ts-expect-error forOrder builds the idempotency key itself
   await coolpay.checkoutSessions.forOrder('A-1', { merchant_ref: 'A-1', amount: 10000, items: [] }, null, { idempotencyKey: 'x' });
   const min: number = CheckoutSessions.MIN_REMAINING_SECONDS;

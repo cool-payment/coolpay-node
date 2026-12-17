@@ -73,6 +73,10 @@ describe('live API', () => {
     expect(second).toMatchObject({ attempt: 2, reused: false, amount: 50000, mode: 'sandbox' });
     expect(second.id).not.toBe(first.id);
     expect(second.token).not.toBe(first.token);
+    // The replaced session stays known: its bills can still be paid until its own expires_at.
+    expect(second.sessions.map((known) => known.id)).toEqual([first.id, second.id]);
+    expect(coolpay.checkoutSessions.allEnded(second)).toBe(false);
+    expect(coolpay.checkoutSessions.allEnded(second, Date.parse(second.expires_at))).toBe(true);
     expect(Date.parse(second.expires_at) - Date.now()).toBeGreaterThan(50 * 60_000);
     expect((await coolpay.checkoutSessions.retrieve(second.id)).status).toBe('open');
   });

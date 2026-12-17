@@ -364,8 +364,8 @@ memutarnya ulang untuk permintaan berikutnya dengan key yang sama. Karena itu:
 const session = await coolpay.checkoutSessions.forOrder(order.number, params, order.coolpaySession, {
   keyPrefix: 'toko-saya', // bawaan 'order'
 });
-// { id, token, amount, mode, expires_at, attempt, reused }
-order.coolpaySession = session; // simpan sebagai JSON, berikan lagi sebagai stored lain kali
+// { id, token, amount, mode, expires_at, attempt, reused, sessions }
+order.coolpaySession = session; // simpan seluruh objek sebagai JSON, berikan lagi sebagai stored lain kali
 ```
 
 - `stored` adalah hasil `forOrder` sebelumnya untuk pesanan itu, atau `null`. `amount` dan `attempt` boleh kembali
@@ -382,6 +382,16 @@ order.coolpaySession = session; // simpan sebagai JSON, berikan lagi sebagai sto
   (`isIdempotencyKeyReused()`, misalnya sesi sebelumnya dibuat tetapi tidak sempat disimpan lalu isi pesanan berubah
   dengan nominal sama) atau mengembalikan sesi lama yang sudah kedaluwarsa. Setelah lima penolakan, error itu
   dilempar. Error lain, termasuk `422` lain, langsung dilempar tanpa mencoba key berikutnya.
+- Sesi yang diganti belum mati: tagihannya tetap bisa dibayar sampai `expires_at` sesi itu, dan pembayaran terlambat
+  tetap bisa menyelesaikannya. Karena itu `sessions` menyimpan semua sesi pesanan (`id`, `mode`, `expires_at`, paling
+  banyak 20 yang terbaru, `CheckoutSessions.MAX_SESSIONS`, yang terbaru di akhir). Daftar ini ikut tersimpan bila
+  Anda menyimpan seluruh objek hasil `forOrder`, dan dibawa ke hasil berikutnya. Data lama tanpa `sessions` tetap
+  diterima: sesi yang tersimpan dianggap satu-satunya sesi. `payment.succeeded` untuk sesi mana pun dari pesanan itu
+  harus tetap diterapkan (callback membawa `merchant_ref` dan `amount`, bukan id sesi).
+- `checkoutSessions.allEnded(stored, now?)` bernilai `true` hanya bila semua sesi yang tercatat sudah melewati
+  `expires_at`-nya (`now` boleh `Date` atau milidetik, bawaan saat ini). Bila belum ada sesi tercatat atau sebuah
+  tanggal tidak bisa dibaca, hasilnya `false`. Baru setelah itu pesanan boleh dibatalkan, bukan karena satu tagihan
+  gagal atau kedaluwarsa.
 - `checkoutSessions.reusable(stored, amount)` menjawab pertanyaan yang sama tanpa permintaan.
 
 Untuk `POST` lain, pakai pola yang sama: key berisi nomor percobaan yang Anda naikkan untuk tagihan baru.

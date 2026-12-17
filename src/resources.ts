@@ -52,6 +52,17 @@ function params<T extends object>(value: T, name: string): T {
 }
 
 /**
+ * One checkout session of an order, as kept in `sessions`. A replaced session is not dead: its bills stay payable
+ * until its own `expires_at`.
+ */
+export interface KnownCheckoutSession {
+  id: string;
+  /** `sandbox` or `live`; `''` when stored data did not say. */
+  mode: Mode | '';
+  expires_at: string;
+}
+
+/**
  * A checkout session kept with an order (for example in a JSON column), so the same session can be shown again
  * instead of creating a new one. What `checkoutSessions.forOrder()` returns; pass it back next time.
  */
@@ -64,11 +75,17 @@ export interface StoredCheckoutSession {
   expires_at: string;
   /** 1 for the order's first session, one higher for every new one. Part of the `Idempotency-Key`. */
   attempt: number;
+  /**
+   * Every session of the order (the newest `CheckoutSessions.MAX_SESSIONS`, the newest last), this one included.
+   * Missing in data stored before the list existed: then the session above is the only one known.
+   */
+  sessions?: KnownCheckoutSession[];
 }
 
 export interface OrderCheckoutSession extends StoredCheckoutSession {
   /** `true` when the stored session was handed back without calling CoolPay. */
   reused: boolean;
+  sessions: KnownCheckoutSession[];
 }
 
 export interface ForOrderOptions extends RequestOptions {
@@ -100,6 +117,28 @@ function replayedExpired(session: CheckoutSession): boolean {
   return !Number.isNaN(expiresAt) && expiresAt <= Date.now();
 }
 
+/** Sessions kept in `sessions`, the newest last. */
+const MAX_SESSIONS = 20;
+
+/**
+ * The sessions of an order known from stored data: the `sessions` list plus the stored current session (data stored
+ * before the list existed has only that one). Entries without an `id` or a string `expires_at` are skipped; the
+ * newest `MAX_SESSIONS` are kept.
+ */
+function knownSessions(stored: unknown): KnownCheckoutSession[] {
+  if (stored === null || typeof stored !== 'object') return [];
+  const list = (stored as { sessions?: unknown }).sessions;
+  const entries: unknown[] = Array.isArray(list) ? [...(list as unknown[]), stored] : [stored];
+  const known = new Map<string, KnownCheckoutSession>();
+  for (const entry of entries) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const { id, mode, expires_at: expiresAt } = entry as Record<string, unknown>;
+    if (typeof id !== 'string' || id === '' || typeof expiresAt !== 'string' || known.has(id)) continue;
+    known.set(id, { id, mode: mode === 'sandbox' || mode === 'live' ? mode : '', expires_at: expiresAt });
+  }
+  return [...known.values()].slice(-MAX_SESSIONS);
+}
+
 /** The `attempt` of stored data, or `null` when there is none or it is not a positive whole number. */
 function storedAttempt(stored: unknown): number | null {
   return stored !== null && typeof stored === 'object' ? whole((stored as { attempt?: unknown }).attempt) : null;
@@ -114,6 +153,9 @@ export class CheckoutSessions {
 
   /** Keys `forOrder()` tries per call before a refused key or a replayed expired session is passed on. */
   static readonly MAX_TRIES = 5;
+
+  /** Sessions `forOrder()` keeps in `sessions`, the newest last. */
+  static readonly MAX_SESSIONS = MAX_SESSIONS;
 
   readonly #request: Requester;
   readonly #mode: Mode;
@@ -149,8 +191,13 @@ export class CheckoutSessions {
    * stored, then the order changed at the same amount), and when CoolPay replays a session that already expired (the
    * stored attempt was lost). Other errors are passed on at once.
    *
+   * A replaced session is not dead: its bills stay payable until its own `expires_at`, and a late payment can still
+   * complete it. So the result keeps every session of the order in `sessions` (id, mode, expires_at; the newest
+   * `MAX_SESSIONS`), carried over from `stored`, and `allEnded()` tells when all of them have passed their end.
+   *
    * ```ts
    * const session = await coolpay.checkoutSessions.forOrder(order.number, params, order.coolpaySession);
+   * // Store it under the order's lock, after checking the order still awaits payment (see the README).
    * await saveOrder({ ...order, coolpaySession: session });
    * res.json({ token: session.token });
    * ```
@@ -183,7 +230,7 @@ export class CheckoutSessions {
 
     if (this.reusable(stored, amount)) {
       const { id, token, mode, expires_at } = stored as StoredCheckoutSession;
-      return { id, token, amount, mode, expires_at, attempt: storedAttempt(stored)!, reused: true };
+      return { id, token, amount, mode, expires_at, attempt: storedAttempt(stored)!, reused: true, sessions: knownSessions(stored) };
     }
 
     // The stored attempt counts even when the rest of the stored data is unusable: starting again at 1 would replay
@@ -205,15 +252,43 @@ export class CheckoutSessions {
       }
       if (tries >= CheckoutSessions.MAX_TRIES || !replayedExpired(session)) break;
     }
+    const mode = session.mode ?? this.#mode;
+    // The replaced sessions stay in the list: their bills can still be paid until their own expires_at.
+    const sessions = knownSessions(stored).filter((known) => known.id !== session.id);
+    sessions.push({ id: session.id, mode, expires_at: session.expires_at });
     return {
       id: session.id,
       token: session.token,
       amount,
-      mode: session.mode ?? this.#mode,
+      mode,
       expires_at: session.expires_at,
       attempt,
       reused: false,
+      sessions: sessions.slice(-MAX_SESSIONS),
     };
+  }
+
+  /**
+   * Whether every known session of the order (`sessions` of what `forOrder()` returned, or the stored session alone
+   * in older data) has passed its `expires_at`: the earliest moment an order may be cancelled. A bill-level
+   * `payment.failed` or `payment.expired` is not enough. `false` when no session is known or an end cannot be read.
+   *
+   * Even then, cancel only when no session is known to be paid (`retrieve()` shows `completed`, or a
+   * `payment.succeeded` arrived but was not applied), and still apply a later `payment.succeeded`: a late payment
+   * can complete an ended session.
+   *
+   * @param stored What `forOrder()` returned last time for this order (`amount` and `attempt` may be digit strings).
+   * @param now The moment to compare with, a `Date` or milliseconds since the epoch. Default: now.
+   */
+  allEnded(stored: unknown, now: Date | number = Date.now()): boolean {
+    const at = now instanceof Date ? now.getTime() : now;
+    if (typeof at !== 'number' || !Number.isFinite(at)) return false;
+    const sessions = knownSessions(stored);
+    if (sessions.length === 0) return false;
+    return sessions.every((known) => {
+      const end = Date.parse(known.expires_at);
+      return !Number.isNaN(end) && end <= at;
+    });
   }
 
   /**

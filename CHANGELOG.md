@@ -15,6 +15,11 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   angka, dan nomor percobaan tersimpan tetap dipakai walaupun bagian lain data sesi rusak. Nomor percobaan naik
   sendiri, paling banyak lima key per panggilan (`CheckoutSessions.MAX_TRIES`), bila CoolPay menolak key yang sudah
   dipakai dengan isi lain atau mengembalikan sesi yang sudah kedaluwarsa, supaya pesanan tidak macet 24 jam.
+  Hasilnya membawa `sessions`: semua sesi pesanan (`id`, `mode`, `expires_at`, paling banyak 20 yang terbaru,
+  `CheckoutSessions.MAX_SESSIONS`), termasuk sesi yang sudah diganti karena tagihannya tetap bisa dibayar sampai
+  `expires_at`-nya. Data lama tanpa daftar itu tetap diterima.
+- `checkoutSessions.allEnded(stored, now?)`: `true` hanya bila semua sesi pesanan yang tercatat sudah melewati
+  `expires_at`-nya, saat paling awal pesanan boleh dibatalkan.
 - Mode `sandbox` atau `live` dari awalan kunci (`cp_test_sk_`, `cp_live_sk_`); kunci lain ditolak tanpa
   menampilkan nilainya.
 - `Idempotency-Key` di setiap `POST` (UUID acak bila tidak diisi), retry untuk error jaringan, timeout, `429`, dan
