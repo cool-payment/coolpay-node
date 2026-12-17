@@ -69,6 +69,28 @@ describe('examples/nextjs-route.ts', () => {
     expect(info).toHaveBeenCalledTimes(4);
   });
 
+  it('answers 200 ignored, with a log line, for payments of a payment link or an open payment code', async () => {
+    const { POST } = await route(both);
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    info.mockClear(); // the spy of an earlier test may still be in place
+    const base = JSON.parse(payment(true)) as Record<string, unknown>;
+    for (const extra of [
+      { payment_link_id: 'lnk_1', payment_link_code: 'ABC123' },
+      { payment_type: 'open', parent_reference: 'TEST-OPEN-1' },
+      { event: 'payment.expired', status: 'EXPIRED', payment_link_id: 'lnk_1', payment_link_code: 'ABC123' },
+    ]) {
+      const body = JSON.stringify({ ...base, ...extra });
+      const res = await POST(post(body, { 'x-coolpay-signature': generateTestHeader(body, SANDBOX_SECRET) }));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ received: true, ignored: 'not_checkout' });
+    }
+    expect(info).toHaveBeenCalledTimes(3);
+    // A checkout session payment of the same shape without those fields is processed.
+    const body = payment(true);
+    const res = await POST(post(body, { 'x-coolpay-signature': generateTestHeader(body, SANDBOX_SECRET) }));
+    expect(await res.json()).toEqual({ received: true });
+  });
+
   it('processes the withdrawal in live mode', async () => {
     const { POST } = await route({ ...both, COOLPAY_SECRET_KEY: LIVE_KEY, COOLPAY_CALLBACK_SECRET: LIVE_SECRET, COOLPAY_CALLBACK_SECRET_OTHER_MODE: SANDBOX_SECRET });
     const res = await POST(post(withdrawal, { 'x-coolpay-signature': generateTestHeader(withdrawal, LIVE_SECRET) }));

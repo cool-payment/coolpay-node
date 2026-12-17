@@ -42,6 +42,8 @@ interface DemoOrder {
   method: string | null;
   confirmed_by: string | null;
   notes: string[];
+  session_count: number;
+  ended: boolean;
 }
 interface CallbackLogEntry {
   verified: boolean;
@@ -75,6 +77,15 @@ const paymentBody = (merchantRef: string, reference: string, overrides: Record<s
     sandbox: true,
     ...overrides,
   });
+
+/** A new demo order with a checkout session (one sandbox action), so callbacks for it can be applied. */
+async function orderWithSession(request: APIRequestContext): Promise<DemoOrder> {
+  const order = (await (await request.post('/api/orders')).json()) as DemoOrder;
+  const checkout = await request.post(`/api/orders/${order.id}/checkout`);
+  expect(checkout.status()).toBe(200);
+  expect(await checkout.json()).toMatchObject({ attempt: 1, reused: false });
+  return order;
+}
 
 /** Posts a callback signed with `secret`, the way CoolPay does. */
 const sendCallback = (request: APIRequestContext, body: string, secret: string) =>
@@ -249,6 +260,13 @@ test('verified callbacks that must not touch an order get 200 ignored, and the o
     ['live secret, sandbox: true', payment(`LIVE-${run}-3`), liveSecret, 'other_mode', 'live'],
     ['withdrawal.completed, live secret', withdrawal, liveSecret, 'other_mode', 'live'],
     ['unknown order', payment(`TEST-${run}-4`, { merchant_ref: `NODE-UNKNOWN-${run}` }), sandboxSecret, 'unknown_order', 'sandbox'],
+    // merchant_ref is matched exactly: another case is another order.
+    ['merchant_ref in lower case', payment(`TEST-${run}-5`, { merchant_ref: order.merchant_ref.toLowerCase() }), sandboxSecret, 'unknown_order', 'sandbox'],
+    // The same callback URL receives payment links and open payment codes of the account: never applied here.
+    ['a payment link', payment(`TEST-${run}-6`, { payment_link_id: 'lnk_e2e', payment_link_code: 'E2E123' }), sandboxSecret, 'payment_link', 'sandbox'],
+    ['an open payment code', payment(`TEST-${run}-7`, { payment_type: 'open', parent_reference: `TEST-${run}-OPEN` }), sandboxSecret, 'open_payment_code', 'sandbox'],
+    // This order never got a checkout session, so no bill of it can be paid: held for staff, not applied.
+    ['an order without a session', payment(`TEST-${run}-8`), sandboxSecret, 'no_session', 'sandbox'],
   ];
 
   const before = (await callbackLog(request)).length;
@@ -263,13 +281,14 @@ test('verified callbacks that must not touch an order get 200 ignored, and the o
   );
 
   const unchanged = (await (await request.get(`/api/orders/${order.id}`)).json()) as DemoOrder;
-  expect(unchanged).toMatchObject({ status: 'pending', reference: null, method: null, confirmed_by: null });
+  expect(unchanged).toMatchObject({ status: 'pending', reference: null, method: null, confirmed_by: null, session_count: 0, ended: false });
+  expect(unchanged.notes).toEqual([expect.stringContaining(`payment TEST-${run}-8 of Rp 50000 not applied`)]);
 });
 
 test('a verified callback with another merchant code is still applied, with a configuration warning', async ({ request }) => {
   // The signature proves the callback is for this merchant's secret; a wrong COOLPAY_MERCHANT_CODE must never drop
   // a payment.
-  const order = (await (await request.post('/api/orders')).json()) as DemoOrder;
+  const order = await orderWithSession(request);
   const reference = `TEST-${Date.now().toString(36).toUpperCase()}-MC`;
   const body = paymentBody(order.merchant_ref, reference, { merchant_code: 'MRC-0000000' });
   const before = (await callbackLog(request)).length;
@@ -289,7 +308,7 @@ test('a verified callback with another merchant code is still applied, with a co
 
 test('a failed or expired bill is a note only: the order stays payable and another bill can still pay it', async ({ request }) => {
   // payment.failed and payment.expired are per bill: the customer can pick another method in the same session.
-  const order = (await (await request.post('/api/orders')).json()) as DemoOrder;
+  const order = await orderWithSession(request);
   const run = Date.now().toString(36).toUpperCase();
   const secret = env.COOLPAY_CALLBACK_SECRET!;
   const ended: Array<[event: string, status: string, reference: string]> = [
@@ -302,7 +321,7 @@ test('a failed or expired bill is a note only: the order stays payable and anoth
     expect(await res.json(), event).toEqual({ received: true });
   }
   const stillPayable = (await (await request.get(`/api/orders/${order.id}`)).json()) as DemoOrder;
-  expect(stillPayable).toMatchObject({ status: 'pending', reference: null, confirmed_by: null });
+  expect(stillPayable).toMatchObject({ status: 'pending', reference: null, confirmed_by: null, session_count: 1, ended: false });
   expect(stillPayable.notes).toHaveLength(2);
   expect(stillPayable.notes[0]).toContain(`payment.failed for bill ${ended[0]![2]}`);
   expect(stillPayable.notes[1]).toContain(`payment.expired for bill ${ended[1]![2]}`);

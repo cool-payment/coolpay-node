@@ -61,9 +61,18 @@ app.post('/api/orders/:id/checkout', express.json(), async (req, res) => {
       expires_in: 3600,
     },
     order.coolpaySession,                    // hasil forOrder sebelumnya untuk pesanan ini, atau null
-  );
+  );                                         // panggilan HTTP ke CoolPay: di luar kunci dan transaksi
 
-  if (!session.reused) await saveCoolpaySession(order, session); // simpan sebagai JSON di pesanan
+  // Simpan di bawah kunci pesanan: baca ulang pesanan, gabungkan daftar sesinya (permintaan lain mungkin menyimpan
+  // sesi lain sementara itu), simpan, lalu periksa apakah pesanan masih menunggu pembayaran.
+  const stillPending = await db.transaction(async (tx) => {
+    const fresh = await tx.findOrderForUpdate(order.id); // misalnya SELECT ... FOR UPDATE
+    const known = new Map([...(fresh.coolpaySession?.sessions ?? []), ...session.sessions].map((s) => [s.id, s]));
+    await tx.saveCoolpaySession(fresh.id, { ...session, sessions: [...known.values()].slice(-20) }); // sebagai JSON
+    return fresh.status === 'pending';
+  });
+  // Sudah dibayar atau dibatalkan sementara itu: sesi tetap tercatat, tetapi jangan berikan token.
+  if (!stillPending) return res.status(409).json({ error: 'order_not_pending' });
   res.json({ token: session.token });        // hanya token yang dikirim ke browser
 });
 ```
@@ -111,6 +120,13 @@ diulang sampai sekitar satu jam dan menahan semua callback sesudahnya, termasuk 
 tanda tangan dengan callback secret kedua mode, lalu abaikan (jawab `200`) callback dari mode yang tidak sedang Anda
 pakai.
 
+**Satu URL callback untuk semua pembayaran akun.** Selain pembayaran sesi checkout, URL callback akun Anda juga
+menerima pembayaran lewat link pembayaran (ada `payment_link_id` dan `payment_link_code`), pembayaran ke kode bayar
+terbuka (`payment_type` bernilai `open`, dengan `parent_reference`), dan transaksi langsung lewat API. Aplikasi yang
+hanya membuat sesi checkout menjawab `200` untuk dua jenis pertama, mencatatnya, dan tidak menerapkannya. Pembayaran
+lainnya dicocokkan dengan `merchant_ref` (persis sama, huruf besar dan kecil dibedakan), `amount`, dan sesi yang Anda
+simpan untuk pesanan itu.
+
 ### Express
 
 Pakai `express.raw()` khusus di route callback, bukan `express.json()`:
@@ -139,6 +155,11 @@ app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '64
   if (mode !== coolpay.mode || CoolPay.webhooks.eventMode(event) !== mode) {
     console.info(`CoolPay: callback ${event.reference} dari mode lain diabaikan.`);
     return res.status(200).json({ received: true, ignored: 'other_mode' });
+  }
+  // Link pembayaran dan kode bayar terbuka akun yang sama: bukan pesanan dari checkout ini.
+  if (event.event !== 'withdrawal.completed' && (event.payment_link_id != null || event.payment_type === 'open')) {
+    console.info(`CoolPay: callback ${event.reference} dari link pembayaran atau kode bayar terbuka diabaikan.`);
+    return res.status(200).json({ received: true, ignored: 'not_checkout' });
   }
 
   switch (event.event) {
@@ -276,8 +297,9 @@ runtime lain (Node.js 18, edge runtime). Hasilnya sama persis dan semua fungsi t
 sesi checkout pelanggan bisa memilih metode lain setelah tagihan pertama gagal atau kedaluwarsa (misalnya QRIS yang
 habis waktunya sebelum sesinya), dan pembayaran berikutnya datang sebagai `payment.succeeded` dengan `reference` lain
 dan `merchant_ref` yang sama. Jadi catat event itu saja: pesanan tetap bisa dibayar sampai `expires_at` sesinya.
-Jangan batalkan pesanan atau kembalikan stok karena satu tagihan gagal atau kedaluwarsa. Batalkan hanya bila semua
-sesi pesanan itu sudah berakhir (`expires_at` tersimpan sudah lewat dan dipastikan lewat cek status).
+Jangan batalkan pesanan atau kembalikan stok karena satu tagihan gagal atau kedaluwarsa. Batalkan hanya bila
+`checkoutSessions.allEnded()` bernilai `true` dan tidak ada sesi yang diketahui sudah dibayar (lihat
+[Idempotensi dan retry](#idempotensi-dan-retry)).
 
 `withdrawal.completed` dikirim saat penarikan saldo Anda sudah ditransfer ke rekening:
 
@@ -322,7 +344,11 @@ bisa menambah event baru.
   catat sebagai peringatan, lalu tetap proses event-nya. Mengabaikannya berarti setiap pembayaran hilang tanpa
   terlihat. Bila Anda perlu menyimpan kode merchant, ambil dari callback yang sudah terverifikasi, jangan minta
   diketik.
-- Cocokkan `merchant_ref` dan `amount` (bukan `total_paid`) dengan pesanan Anda sebelum menandai lunas.
+- Callback dari link pembayaran (`payment_link_id`) atau kode bayar terbuka (`payment_type` `open`) bukan pesanan
+  dari sesi checkout Anda: catat, jawab `200`, jangan terapkan (kecuali aplikasi Anda memang membuatnya).
+- Cocokkan `merchant_ref` persis (huruf besar dan kecil dibedakan; di MySQL pakai `BINARY`), `amount` (bukan
+  `total_paid`), dan sesi yang Anda simpan untuk pesanan itu sebelum menandai lunas. `PAID` yang tidak bisa Anda
+  terapkan (nominal berbeda, pesanan tanpa sesi) dicatat untuk staf, dan pesanan itu tidak dibatalkan otomatis.
 - Proses sekali per pasangan (`reference`, `status`). Callback yang sama bisa datang lebih dari sekali.
 - `payment.failed` dan `payment.expired` hanya menjadi catatan pada pesanan, karena berlaku per tagihan: pesanan tetap
   bisa dibayar dengan metode lain sampai `expires_at` sesinya, dan tidak pernah dibatalkan karena satu tagihan.
@@ -336,9 +362,15 @@ bisa menambah event baru.
 ## Cek status (cadangan saat callback terlambat)
 
 ```ts
-const session = await coolpay.checkoutSessions.retrieve(order.coolpaySession.id);
-if (session.status === 'completed' && session.payment?.status === 'PAID') {
-  await markOrderPaid(session.merchant_ref, session.payment.reference, session.payment.amount);
+// Setiap sesi pesanan yang belum lewat expires_at-nya: tagihan sesi yang sudah diganti tetap bisa dibayar.
+for (const known of order.coolpaySession.sessions) {
+  if (Date.parse(known.expires_at) <= Date.now()) continue;
+  // Di dalam permintaan pelanggan: tanpa retry dan dengan batas waktu pendek.
+  const session = await coolpay.checkoutSessions.retrieve(known.id, { maxRetries: 0, timeoutMs: 5000 });
+  if (session.status === 'completed' && session.payment?.status === 'PAID') {
+    await markOrderPaid(session.merchant_ref, session.payment.reference, session.payment.amount);
+    break;
+  }
 }
 ```
 
@@ -390,8 +422,17 @@ order.coolpaySession = session; // simpan seluruh objek sebagai JSON, berikan la
   harus tetap diterapkan (callback membawa `merchant_ref` dan `amount`, bukan id sesi).
 - `checkoutSessions.allEnded(stored, now?)` bernilai `true` hanya bila semua sesi yang tercatat sudah melewati
   `expires_at`-nya (`now` boleh `Date` atau milidetik, bawaan saat ini). Bila belum ada sesi tercatat atau sebuah
-  tanggal tidak bisa dibaca, hasilnya `false`. Baru setelah itu pesanan boleh dibatalkan, bukan karena satu tagihan
-  gagal atau kedaluwarsa.
+  tanggal tidak bisa dibaca, hasilnya `false`.
+- Simpan hasil `forOrder` di dalam transaksi database atau kunci yang sama dengan tempat Anda memeriksa ulang bahwa
+  pesanan masih menunggu pembayaran, seperti contoh di [Mulai cepat](#1-server-membuat-sesi-checkout). Panggilan ke
+  CoolPay sendiri jangan dilakukan di dalam kunci itu. Gabungkan daftar `sessions` yang tersimpan dengan yang baru,
+  karena permintaan lain bisa menyimpan sesi lain sementara itu. Bila pesanan sudah tidak menunggu pembayaran, sesi
+  tetap disimpan tetapi token jangan diberikan.
+- Batalkan pesanan hanya bila `allEnded()` bernilai `true` **dan** tidak ada sesinya yang diketahui sudah dibayar:
+  misalnya `retrieve()` mengembalikan status `completed`, atau ada `payment.succeeded` yang diterima tetapi belum
+  diterapkan (nominal berbeda, pesanan terkunci). Tandai sebuah sesi sebagai selesai hanya setelah pembayarannya
+  tercatat. Sebelum membatalkan, baca setiap sesi dengan `retrieve()` dari tugas terjadwal, bukan dari callback, dan
+  tetap terapkan `payment.succeeded` yang datang terlambat.
 - `checkoutSessions.reusable(stored, amount)` menjawab pertanyaan yang sama tanpa permintaan.
 
 Untuk `POST` lain, pakai pola yang sama: key berisi nomor percobaan yang Anda naikkan untuk tagihan baru.
@@ -551,9 +592,12 @@ awal sampai akhir: tombol Bayar, sesi yang dipakai lagi per pesanan (`forOrder`)
 raw body untuk kedua mode, dan status pesanan yang hanya berubah menjadi Lunas dari server. Uji Playwright di folder
 yang sama membayar pesanan itu lewat popup dan Simulator pembayaran di dashboard, lalu memeriksa bahwa callback palsu
 dijawab `401` dan callback sah yang tidak boleh menyentuh pesanan (mode lain, field `sandbox` yang tidak sesuai,
-pesanan tidak dikenal) dijawab `200` tanpa mengubah pesanan. Uji yang sama memastikan callback dengan
-`merchant_code` lain tetap diproses dengan peringatan, dan tagihan yang gagal atau kedaluwarsa hanya menjadi catatan
-sehingga pesanan masih bisa dibayar dengan tagihan lain.
+pesanan tidak dikenal, `merchant_ref` dengan huruf berbeda, link pembayaran, kode bayar terbuka, pesanan tanpa sesi)
+dijawab `200` tanpa mengubah pesanan. Uji yang sama memastikan callback dengan `merchant_code` lain tetap diproses
+dengan peringatan, dan tagihan yang gagal atau kedaluwarsa hanya menjadi catatan sehingga pesanan masih bisa dibayar
+dengan tagihan lain. Contoh ini menyimpan daftar `sessions` setiap pesanan, membaca setiap sesi yang masih berlaku
+saat callback terlambat, dan baru menganggap pesanan berakhir (`ended` di `GET /api/orders/:id`) bila `allEnded()`
+bernilai `true` dan tidak ada pembayaran yang tertahan.
 
 ```bash
 npm run build                      # di root repo, karena contoh memakai paket ini dari folder lokal

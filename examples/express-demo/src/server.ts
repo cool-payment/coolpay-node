@@ -5,8 +5,9 @@
 //      (checkoutSessions.forOrder, with the next attempt number in the Idempotency-Key), and returns the token.
 //   3. The browser opens the popup with CoolPay.pay(token).
 //   4. CoolPay calls POST /coolpay/callback; the server verifies the signature on the RAW body against the callback
-//      secrets of both modes, ignores (200) callbacks that must not touch an order, and marks the order paid. When
-//      no callback arrived yet, GET /api/orders/:id falls back to checkoutSessions.retrieve.
+//      secrets of both modes, ignores (200) callbacks that must not touch an order (other mode, payment links and
+//      open payment codes of the same account), and marks the order paid. When no callback arrived yet,
+//      GET /api/orders/:id falls back to checkoutSessions.retrieve for every session of the order still open.
 //   5. The page polls GET /api/orders/:id and shows "Lunas" only from that server status.
 //
 // Orders live in memory: restart the server and they are gone. Run with Node.js 22.18 or later (type stripping).
@@ -16,12 +17,14 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import {
+  CheckoutSessions,
   CoolPay,
   CoolPayApiError,
   CoolPaySignatureError,
   buildCheckoutItems,
   isLoopbackHost,
   type CoolPayEvent,
+  type KnownCheckoutSession,
   type Mode,
   type OrderCheckoutSession,
   type PaymentEvent,
@@ -107,7 +110,10 @@ interface Order {
   amount: number;
   status: 'pending' | 'paid';
   createdAt: string;
-  /** The checkout session kept with the order (what forOrder returned), reused while it can still be paid. */
+  /**
+   * The checkout session kept with the order (what forOrder returned), reused while it can still be paid. Its
+   * `sessions` lists every session of the order: a replaced one stays payable until its own expires_at.
+   */
   coolpaySession: OrderCheckoutSession | null;
   lastStatusCheck: number;
   paidReference: string | null;
@@ -119,6 +125,8 @@ interface Order {
   lastEvent: string | null;
   /** Staff notes, for example a failed or expired bill. A note never changes whether the order can be paid. */
   notes: string[];
+  /** PAID bills that were received but not applied (amount differs, no session): staff decide, never auto-cancel. */
+  heldPayments: string[];
 }
 
 interface CallbackLogEntry {
@@ -170,6 +178,40 @@ function markPaid(
   console.log(`[order ${order.merchantRef}] paid by ${payment.reference} (${payment.method}), confirmed by ${by}`);
 }
 
+/**
+ * Whether the order has ended unpaid: every known session has passed its expires_at (allEnded) and no session is
+ * known to be paid. Only then may a shop cancel it; a late payment.succeeded must still be applied.
+ */
+function endedUnpaid(order: Order): boolean {
+  return (
+    order.status === 'pending' &&
+    order.heldPayments.length === 0 &&
+    coolpay.checkoutSessions.allEnded(order.coolpaySession)
+  );
+}
+
+/** The latest expires_at of the order's sessions: until then some bill of the order can still be paid. */
+function payableUntil(order: Order): string | null {
+  const ends = (order.coolpaySession?.sessions ?? []).map((known) => known.expires_at).sort();
+  return ends.at(-1) ?? null;
+}
+
+/** Records a PAID bill that was not applied, once per reference, as a staff note. */
+function holdPayment(order: Order, payment: { reference: string; amount: number | null }, why: string): void {
+  if (order.heldPayments.includes(payment.reference)) return;
+  order.heldPayments.push(payment.reference);
+  const note = `payment ${payment.reference} of Rp ${payment.amount} not applied (${why}): check it by hand`;
+  order.notes.push(note);
+  console.warn(`[order ${order.merchantRef}] ${note}`);
+}
+
+/** The union of session lists by id, the newest last, at most CheckoutSessions.MAX_SESSIONS. */
+function mergeSessions(...lists: KnownCheckoutSession[][]): KnownCheckoutSession[] {
+  const known = new Map<string, KnownCheckoutSession>();
+  for (const list of lists) for (const session of list) known.set(session.id, session);
+  return [...known.values()].slice(-CheckoutSessions.MAX_SESSIONS);
+}
+
 function publicOrder(order: Order) {
   return {
     id: order.id,
@@ -184,6 +226,8 @@ function publicOrder(order: Order) {
     duplicate_payments: order.duplicatePayments,
     last_event: order.lastEvent,
     notes: order.notes,
+    session_count: order.coolpaySession?.sessions.length ?? 0,
+    ended: endedUnpaid(order),
   };
 }
 
@@ -194,24 +238,31 @@ function handlePaymentEvent(event: PaymentEvent): string | undefined {
   if (processed.has(key)) return 'duplicate';
   processed.add(key);
 
+  // merchant_ref is matched exactly (case-sensitive): a Map lookup, like a BINARY comparison in SQL.
   const order = event.merchant_ref ? ordersByRef.get(event.merchant_ref) : undefined;
   if (!order) {
     console.warn(`[callback] unknown merchant_ref ${event.merchant_ref}: logged and answered 200`);
     return 'unknown_order';
   }
+  // This shop pays orders only through its own checkout sessions: an order without one cannot have this bill.
+  if (!order.coolpaySession?.sessions.some((known) => known.mode === coolpay.mode)) {
+    if (event.event === 'payment.succeeded') holdPayment(order, event, 'the order has no CoolPay session');
+    return 'no_session';
+  }
   if (event.event === 'payment.succeeded') {
     if (event.amount !== order.amount) {
       // Never mark an order paid for a different amount; check it by hand.
-      console.warn(`[callback] ${event.reference} paid ${event.amount} for ${order.merchantRef} of ${order.amount}`);
       order.lastEvent = 'amount_mismatch';
+      holdPayment(order, event, `amount differs from the order total Rp ${order.amount}`);
       return 'amount_mismatch';
     }
     markPaid(order, { reference: event.reference, method: event.method, paidAt: event.paid_at }, 'callback');
   } else {
     // payment.failed and payment.expired are per bill, not per order: the customer can pick another method in the
-    // same session. So this is a note only: the order stays payable until its session's expires_at, and one failed
-    // or expired bill never cancels it. A late failed or expired bill after payment.succeeded never unpays it.
-    const until = order.coolpaySession?.expires_at;
+    // same session, and bills of a replaced session stay payable until its own expires_at. So this is a note only:
+    // one failed or expired bill never cancels the order (endedUnpaid() decides when it has ended). A late failed
+    // or expired bill after payment.succeeded never unpays it.
+    const until = payableUntil(order);
     const note =
       `${event.event} for bill ${event.reference}` +
       (order.status === 'paid' ? ' after the order was paid' : `; the order stays payable${until ? ` until ${until}` : ''}`);
@@ -280,7 +331,11 @@ app.post('/coolpay/callback', express.raw({ type: 'application/json', limit: '64
     case 'payment.succeeded':
     case 'payment.failed':
     case 'payment.expired':
-      ignored = handlePaymentEvent(event);
+      // One callback URL receives every payment of the account. This shop only creates checkout sessions, so
+      // payments of a payment link or an open payment code of the same account are logged and never applied.
+      if (event.payment_link_id != null) ignored = 'payment_link';
+      else if (event.payment_type === 'open') ignored = 'open_payment_code';
+      else ignored = handlePaymentEvent(event);
       break;
     case 'withdrawal.completed':
       // A withdrawal reached the bank account: nothing to do in this shop (process once per reference and
@@ -321,6 +376,7 @@ app.post('/api/orders', (_req, res) => {
     duplicatePayments: [],
     lastEvent: null,
     notes: [],
+    heldPayments: [],
   };
   orders.set(id, order);
   ordersByRef.set(merchantRef, order);
@@ -356,7 +412,17 @@ app.post('/api/orders/:id/checkout', async (req, res) => {
       order.coolpaySession,
       { keyPrefix: 'toko-uji-node' },
     );
-    order.coolpaySession = session;
+    // Store the session under the order's lock; the CoolPay call above ran outside it. With a database this is one
+    // transaction: load the order row FOR UPDATE, merge the session lists (another request may have stored a
+    // session meanwhile), save, and re-check that the order still awaits payment. Here the synchronous block after
+    // the await does the same, because nothing else runs in between.
+    const fresh = orders.get(order.id)!;
+    fresh.coolpaySession = { ...session, sessions: mergeSessions(fresh.coolpaySession?.sessions ?? [], session.sessions) };
+    if (fresh.status !== 'pending') {
+      // Paid meanwhile: the session stays recorded, but no token is handed out.
+      res.status(409).json({ error: 'order_paid' });
+      return;
+    }
     res.json({ token: session.token, expires_at: session.expires_at, attempt: session.attempt, reused: session.reused });
   } catch (err) {
     if (err instanceof CoolPayApiError) {
@@ -375,21 +441,28 @@ app.get('/api/orders/:id', async (req, res) => {
     res.status(404).json({ error: 'order_not_found' });
     return;
   }
-  // Fallback when the callback is late: read the session, at most once per 10 seconds per order.
-  const sessionId = order.coolpaySession?.id;
-  if (order.status === 'pending' && sessionId && Date.now() - order.lastStatusCheck >= STATUS_CHECK_INTERVAL_MS) {
+  // Fallback when the callback is late: read every session of the order that has not passed its expires_at (a
+  // replaced session's bills stay payable), at most once per 10 seconds per order. A read inside the customer's
+  // request: no retries and a short timeout.
+  const open = (order.coolpaySession?.sessions ?? []).filter(
+    (known) => known.mode === coolpay.mode && Date.parse(known.expires_at) > Date.now(),
+  );
+  if (order.status === 'pending' && open.length > 0 && Date.now() - order.lastStatusCheck >= STATUS_CHECK_INTERVAL_MS) {
     order.lastStatusCheck = Date.now();
-    try {
-      const session = await coolpay.checkoutSessions.retrieve(sessionId);
-      if (session.status === 'completed' && session.payment?.status === 'PAID' && session.payment.amount === order.amount) {
-        markPaid(
-          order,
-          { reference: session.payment.reference, method: session.payment.method, paidAt: session.payment.paid_at },
-          'status_check',
-        );
+    for (const known of open) {
+      try {
+        const session = await coolpay.checkoutSessions.retrieve(known.id, { maxRetries: 0, timeoutMs: 5000 });
+        const payment = session.status === 'completed' && session.payment?.status === 'PAID' ? session.payment : null;
+        if (!payment) continue;
+        if (payment.amount !== order.amount) {
+          holdPayment(order, payment, `amount differs from the order total Rp ${order.amount}`);
+          continue;
+        }
+        markPaid(order, { reference: payment.reference, method: payment.method, paidAt: payment.paid_at }, 'status_check');
+        break;
+      } catch (err) {
+        console.error('[status check]', err instanceof Error ? err.message : err);
       }
-    } catch (err) {
-      console.error('[status check]', err instanceof Error ? err.message : err);
     }
   }
   res.set('Cache-Control', 'no-store').json(publicOrder(order));

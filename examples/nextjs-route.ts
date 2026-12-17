@@ -41,15 +41,19 @@ async function readBody(req: Request, limit: number): Promise<Uint8Array | null>
 }
 
 async function applyPayment(event: PaymentEvent): Promise<void> {
-  // Look the order up by event.merchant_ref; process once per (reference, status); compare event.amount with the
-  // order total before marking it paid. Unknown order: log it, still answer 200.
+  // Look the order up by event.merchant_ref, matched exactly (case-sensitive; BINARY in MySQL), and check it has a
+  // checkout session you stored for it in this mode; process once per (reference, status); compare event.amount
+  // with the order total before marking it paid. A session's bills, also of a replaced session, stay payable until
+  // its own expires_at, so apply a late payment.succeeded too. Unknown order: log it, still answer 200. A PAID bill
+  // you do not apply (amount differs, no session): leave a note for staff, never cancel that order automatically.
   void event;
 }
 
 async function noteEndedBill(event: PaymentEvent): Promise<void> {
   // payment.failed and payment.expired are per bill, not per order: the customer can pick another method in the same
-  // session. Add a note to the order and keep it payable until its session's expires_at; never cancel the order or
-  // restock from one failed or expired bill, and never unpay an order that is already paid.
+  // session. Add a note to the order and keep it payable; never cancel the order or restock from one failed or
+  // expired bill, and never unpay an order that is already paid. Cancel only from a scheduled job, when
+  // coolpay.checkoutSessions.allEnded(order.coolpaySession) is true and no session is known to be paid.
   void event;
 }
 
@@ -73,6 +77,13 @@ export async function POST(req: Request): Promise<Response> {
   if (mode !== coolpay.mode || CoolPay.webhooks.eventMode(event) !== mode) {
     console.info(`CoolPay callback ${event.reference} (${mode} secret) ignored: this app runs in ${coolpay.mode}.`);
     return Response.json({ received: true, ignored: 'other_mode' });
+  }
+
+  // One callback URL receives every payment of the account. An app that only creates checkout sessions logs the
+  // payments of a payment link or an open payment code and answers 200 without applying them.
+  if (event.event !== 'withdrawal.completed' && (event.payment_link_id != null || event.payment_type === 'open')) {
+    console.info(`CoolPay callback ${event.reference} ignored: a payment link or open payment code payment.`);
+    return Response.json({ received: true, ignored: 'not_checkout' });
   }
 
   switch (event.event) {
