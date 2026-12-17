@@ -95,6 +95,7 @@ const sendCallback = (request: APIRequestContext, body: string, secret: string) 
   });
 
 test('pays a demo order with BCA Virtual Account through the popup and the dashboard simulator', async ({ page, browser, request }) => {
+  test.setTimeout(360_000);
   const coolpay = new CoolPay(env.COOLPAY_SECRET_KEY!, { baseUrl: env.COOLPAY_API_BASE ?? env.COOLPAY_DEV_API });
 
   // 1. The shop page with a fresh order.
@@ -174,10 +175,11 @@ test('pays a demo order with BCA Virtual Account through the popup and the dashb
   await expect(page.locator('#paid-detail')).toContainText(bill.reference);
   await shot(page, '06-demo-paid.png');
 
-  // The signed callback arrived and was verified on the raw body.
+  // The signed callback arrived and was verified on the raw body. The outbox of a busy shared dev stack can take
+  // more than a minute to send it (72 s for the first attempt was seen on 17 Dec), so allow three.
   await expect
     .poll(async () => (await callbackLog(request)).find((entry) => entry.merchantRef === orderRef && entry.verified), {
-      timeout: 60_000,
+      timeout: 180_000,
     })
     .toMatchObject({ verified: true, httpStatus: 200, event: 'payment.succeeded', reference: bill.reference, status: 'PAID' });
 
@@ -219,7 +221,11 @@ test('a callback with a bad signature gets 401 and does not change the order', a
     expect(res.status(), label).toBe(401);
     expect(await res.json(), label).toEqual({ error: 'invalid_signature' });
   }
-  const after = (await callbackLog(request)).slice(before);
+  // A late real callback of an earlier test may land in between: keep the refused attempts and anything that
+  // verified for this order.
+  const after = (await callbackLog(request))
+    .slice(before)
+    .filter((entry) => !entry.verified || entry.merchantRef === order.merchant_ref);
   expect(after.map((entry) => [entry.verified, entry.httpStatus])).toEqual(attempts.map(() => [false, 401]));
   expect(after.map((entry) => entry.reason)).toEqual(['mismatch', 'mismatch', 'malformed_header', 'missing_header', 'mismatch']);
 
@@ -275,7 +281,9 @@ test('verified callbacks that must not touch an order get 200 ignored, and the o
     expect(res.status(), `${label} (a server started without the e2e other-mode secret answers 401)`).toBe(200);
     expect(await res.json(), label).toEqual({ received: true, ignored });
   }
-  const after = (await callbackLog(request)).slice(before);
+  // Only the entries of these cases: a late real callback of an earlier test may land in between.
+  const references = new Set(cases.map(([, body]) => (JSON.parse(body) as { reference: string }).reference));
+  const after = (await callbackLog(request)).slice(before).filter((entry) => references.has(entry.reference ?? ''));
   expect(after.map((entry) => [entry.verified, entry.httpStatus, entry.ignored, entry.mode])).toEqual(
     cases.map(([, , , ignored, mode]) => [true, 200, ignored, mode]),
   );
@@ -296,7 +304,7 @@ test('a verified callback with another merchant code is still applied, with a co
   expect(res.status()).toBe(200);
   expect(await res.json()).toEqual({ received: true });
 
-  const [entry] = (await callbackLog(request)).slice(before);
+  const entry = (await callbackLog(request)).slice(before).find((logged) => logged.reference === reference);
   const expectWarning = Boolean(env.COOLPAY_MERCHANT_CODE) && env.COOLPAY_MERCHANT_CODE !== 'MRC-0000000';
   expect(entry).toMatchObject({ verified: true, httpStatus: 200, event: 'payment.succeeded', reference, mode: 'sandbox' });
   expect(entry!.ignored).toBeUndefined();
