@@ -4,7 +4,7 @@
   "description": "SDK resmi CoolPay untuk Node.js dan TypeScript: checkout session, transaksi, payment link, metode pembayaran, dan verifikasi callback.",
   "license": "MIT",
   "author": "PT Hobicode Teknologi Indonesia",
-  "homepage": "https://coolpay.id",
+  "homepage": "https://github.com/coolpay-id/coolpay-node#readme",
   "keywords": [
     "coolpay",
     "payment",
@@ -62,5 +62,12 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coolpay-id/coolpay-node.git"
+  },
+  "bugs": {
+    "url": "https://github.com/coolpay-id/coolpay-node/issues"
   }
 }
