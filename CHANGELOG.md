@@ -19,7 +19,8 @@ dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
   `CheckoutSessions.MAX_SESSIONS`), termasuk sesi yang sudah diganti karena tagihannya tetap bisa dibayar sampai
   `expires_at`-nya. Data lama tanpa daftar itu tetap diterima.
 - `checkoutSessions.allEnded(stored, now?)`: `true` hanya bila semua sesi pesanan yang tercatat sudah melewati
-  `expires_at`-nya, saat paling awal pesanan boleh dibatalkan.
+  `expires_at`-nya, saat paling awal pesanan boleh dibatalkan. Selama klien memakai kunci uji, pesanan yang punya sesi
+  live tidak pernah dianggap berakhir, karena kunci uji tidak bisa membaca sesi itu.
 - Mode `sandbox` atau `live` dari awalan kunci (`cp_test_sk_`, `cp_live_sk_`); kunci lain ditolak tanpa
   menampilkan nilainya.
 - `Idempotency-Key` di setiap `POST` (UUID acak bila tidak diisi), retry untuk error jaringan, timeout, `429`, dan

@@ -433,6 +433,13 @@ order.coolpaySession = session; // simpan seluruh objek sebagai JSON, berikan la
   diterapkan (nominal berbeda, pesanan terkunci). Tandai sebuah sesi sebagai selesai hanya setelah pembayarannya
   tercatat. Sebelum membatalkan, baca setiap sesi dengan `retrieve()` dari tugas terjadwal, bukan dari callback, dan
   tetap terapkan `payment.succeeded` yang datang terlambat.
+- Uang sungguhan tidak pernah dibatalkan berdasarkan dugaan. Kunci uji tidak bisa membaca sesi live, jadi selama
+  aplikasi Anda berjalan dengan kunci uji, pesanan yang punya sesi live tidak dianggap berakhir (`allEnded()` bernilai
+  `false`) dan tidak dibatalkan. Pesanan itu diselesaikan setelah aplikasi kembali memakai kunci live dan sesinya bisa
+  dibaca. Sesi sandbox saat aplikasi memakai kunci live tetap berakhir menurut waktunya.
+- Sesi yang terbaca `expired` lewat `retrieve()` baru boleh ditindaklanjuti setelah `expires_at` sesi itu ditambah
+  sekitar dua menit, karena CoolPay mengubah sesi yang kedaluwarsa menjadi `completed` bila pembayaran masuk
+  terlambat. Sebelum itu, anggap hasilnya belum pasti dan periksa lagi nanti.
 - `checkoutSessions.reusable(stored, amount)` menjawab pertanyaan yang sama tanpa permintaan.
 
 Untuk `POST` lain, pakai pola yang sama: key berisi nomor percobaan yang Anda naikkan untuk tagihan baru.

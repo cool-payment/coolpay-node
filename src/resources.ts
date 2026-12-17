@@ -277,6 +277,11 @@ export class CheckoutSessions {
    * `payment.succeeded` arrived but was not applied), and still apply a later `payment.succeeded`: a late payment
    * can complete an ended session.
    *
+   * Real money is never cancelled on an assumption: a test key cannot read a live session, so while this client runs
+   * with a test key, an order with a `live` session never counts as ended by the clock (`false`). It is settled once
+   * the application is back on its live key. A sandbox session under a live key still ends by its clock, and so does
+   * a session whose mode is unknown (`''`, older stored data).
+   *
    * @param stored What `forOrder()` returned last time for this order (`amount` and `attempt` may be digit strings).
    * @param now The moment to compare with, a `Date` or milliseconds since the epoch. Default: now.
    */
@@ -285,6 +290,7 @@ export class CheckoutSessions {
     if (typeof at !== 'number' || !Number.isFinite(at)) return false;
     const sessions = knownSessions(stored);
     if (sessions.length === 0) return false;
+    if (this.#mode === 'sandbox' && sessions.some((known) => known.mode === 'live')) return false;
     return sessions.every((known) => {
       const end = Date.parse(known.expires_at);
       return !Number.isNaN(end) && end <= at;

@@ -323,6 +323,31 @@ describe('checkoutSessions.forOrder', () => {
     expect(sessions.allEnded(stored(1), NOW)).toBe(false);
   });
 
+  it('allEnded() never ends a live session by its clock while the client runs with a test key', () => {
+    const at = NOW + 30 * 24 * 60 * 60_000; // a month later
+    const live = { id: 'sess_live', mode: 'live', expires_at: new Date(NOW - 60 * 60_000).toISOString() };
+    const sandbox = { id: 'sess_sbx', mode: 'sandbox', expires_at: new Date(NOW - 60 * 60_000).toISOString() };
+    const unknown = { id: 'sess_old', mode: 'test', expires_at: new Date(NOW - 60 * 60_000).toISOString() };
+    const testKey = setup(TEST_KEY, []).coolpay.checkoutSessions;
+    const liveKey = setup(LIVE_KEY, []).coolpay.checkoutSessions;
+    const order = (current: typeof live, list: (typeof live)[]) => ({ ...current, token: 'tok', amount: 254500, attempt: 2, sessions: list });
+
+    // A test key cannot read a live session: real money is never cancelled on an assumption.
+    expect(testKey.allEnded(order(live, [live]), at)).toBe(false);
+    expect(testKey.allEnded({ ...live, token: 'tok' }, at)).toBe(false); // older data without a list
+    // The same list under a live key ends by its clock.
+    expect(liveKey.allEnded(order(live, [live]), at)).toBe(true);
+    // A sandbox session under a live key still ends by its clock.
+    expect(liveKey.allEnded(order(sandbox, [sandbox]), at)).toBe(true);
+    // Mixed: one live session keeps a test-key client from calling the order ended; a live key decides by the clock.
+    expect(testKey.allEnded(order(sandbox, [live, sandbox]), at)).toBe(false);
+    expect(liveKey.allEnded(order(sandbox, [live, sandbox]), at)).toBe(true);
+    expect(liveKey.allEnded(order(sandbox, [live, { ...sandbox, expires_at: new Date(at + 60_000).toISOString() }]), at)).toBe(false);
+    // Sandbox and unknown modes (stored as '') keep the clock rule under a test key.
+    expect(testKey.allEnded(order(sandbox, [sandbox]), at)).toBe(true);
+    expect(testKey.allEnded(order(unknown, [unknown, sandbox]), at)).toBe(true);
+  });
+
   it('allEnded() compares with the current time by default', () => {
     vi.useFakeTimers({ now: NOW });
     const { coolpay } = setup(TEST_KEY, []);
