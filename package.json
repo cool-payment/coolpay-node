@@ -4,7 +4,7 @@
   "description": "Library Node.js dan TypeScript resmi untuk menerima pembayaran CoolPay.",
   "license": "MIT",
   "author": "PT Hobicode Teknologi Indonesia",
-  "homepage": "https://github.com/CoolPayment/coolpay-node#readme",
+  "homepage": "https://github.com/cool-payment/coolpay-node#readme",
   "keywords": [
     "coolpay",
     "payment",
@@ -65,9 +65,9 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CoolPayment/coolpay-node.git"
+    "url": "git+https://github.com/cool-payment/coolpay-node.git"
   },
   "bugs": {
-    "url": "https://github.com/CoolPayment/coolpay-node/issues"
+    "url": "https://github.com/cool-payment/coolpay-node/issues"
   }
 }
