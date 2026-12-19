@@ -241,6 +241,10 @@ export async function POST(req: Request) {
   if (mode !== coolpay.mode || CoolPay.webhooks.eventMode(event) !== mode) {
     return Response.json({ received: true, ignored: 'other_mode' }); // catat, jangan sentuh pesanan
   }
+  // Link pembayaran dan kode bayar terbuka dari akun yang sama: bukan pesanan dari checkout ini.
+  if (event.event !== 'withdrawal.completed' && (event.payment_link_id != null || event.payment_type === 'open')) {
+    return Response.json({ received: true, ignored: 'not_checkout' });
+  }
   if (event.event === 'payment.succeeded') await markOrderPaid(event);
   return Response.json({ received: true });
 }
