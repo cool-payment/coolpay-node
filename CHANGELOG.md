@@ -3,7 +3,7 @@
 Semua perubahan penting pada paket ini dicatat di sini. Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/)
 dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
-## [1.0.0] - 2026-12-16
+## [1.0.0] - 2026-12-19
 
 ### Ditambahkan
 
