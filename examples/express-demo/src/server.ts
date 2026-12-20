@@ -28,7 +28,7 @@ import {
   type Mode,
   type OrderCheckoutSession,
   type PaymentEvent,
-} from '@coolpay-id/node';
+} from '@cool-payment/node';
 import { renderPage } from './page.ts';
 
 /** Loads KEY=VALUE lines into process.env (values already in the environment win). Secrets stay off the command line. */

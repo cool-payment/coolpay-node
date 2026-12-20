@@ -1,7 +1,7 @@
 // The built ESM entry resolves through package.json "exports" and exposes the public API.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { CoolPay, CoolPayApiError, CoolPayError, buildCheckoutItems, verifySignature, webhooks, VERSION } from '@coolpay-id/node';
+import { CoolPay, CoolPayApiError, CoolPayError, buildCheckoutItems, verifySignature, webhooks, VERSION } from '@cool-payment/node';
 
 assert.equal(typeof CoolPay, 'function');
 assert.equal(new CoolPay('cp_test_sk_smoke0123456789').mode, 'sandbox');
@@ -14,4 +14,4 @@ for (const file of ['index.js', 'index.cjs']) {
   const code = readFileSync(new URL(`../../dist/${file}`, import.meta.url), 'utf8');
   assert.doesNotMatch(code, /\bfrom\s*["']node:|\brequire\(\s*["']|\bimport\(\s*["']/, `${file} has a static module reference`);
 }
-console.log(`esm ok: @coolpay-id/node ${VERSION} on Node.js ${process.versions.node}`);
+console.log(`esm ok: @cool-payment/node ${VERSION} on Node.js ${process.versions.node}`);

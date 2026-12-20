@@ -8,7 +8,7 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { CoolPay, generateTestHeader } from '@coolpay-id/node';
+import { CoolPay, generateTestHeader } from '@cool-payment/node';
 import { otherModeSecret, readEnvFile } from './env.ts';
 
 function loadEnv(): Record<string, string> {

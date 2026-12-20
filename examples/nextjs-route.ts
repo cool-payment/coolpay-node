@@ -1,6 +1,6 @@
 // Next.js App Router callback route, for example app/api/coolpay/callback/route.ts.
 // Read the raw body (capped in size) and verify it before any JSON parsing.
-import { CoolPay, CoolPaySignatureError, type CoolPayEvent, type PaymentEvent } from '@coolpay-id/node';
+import { CoolPay, CoolPaySignatureError, type CoolPayEvent, type PaymentEvent } from '@cool-payment/node';
 
 export const runtime = 'nodejs';
 

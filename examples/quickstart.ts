@@ -5,7 +5,7 @@ import {
   buildCheckoutItems,
   type CheckoutSessionDetails,
   type StoredCheckoutSession,
-} from '@coolpay-id/node';
+} from '@cool-payment/node';
 
 const coolpay = new CoolPay(process.env.COOLPAY_SECRET_KEY ?? '', {
   // Leave baseUrl out in production; set it to a test server in your own tests.

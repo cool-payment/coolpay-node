@@ -14,7 +14,7 @@ import {
   type OrderCheckoutSession,
   type StoredCheckoutSession,
   type Transaction,
-} from '@coolpay-id/node';
+} from '@cool-payment/node';
 
 const coolpay = new CoolPay('cp_test_sk_x', { baseUrl: 'http://127.0.0.1:3043', timeoutMs: 5000, maxRetries: 1 });
 const mode: Mode = coolpay.mode;

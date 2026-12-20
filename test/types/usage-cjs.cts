@@ -1,5 +1,5 @@
 // Type tests of the built CommonJS declarations (dist/index.d.cts).
-import cp = require('@coolpay-id/node');
+import cp = require('@cool-payment/node');
 
 const coolpay = new cp.CoolPay('cp_test_sk_x');
 export const mode: cp.Mode = coolpay.mode;

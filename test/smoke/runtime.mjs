@@ -14,7 +14,7 @@ import {
   eventMode,
   verify,
   verifySignature,
-} from '@coolpay-id/node';
+} from '@cool-payment/node';
 
 const KEY = 'cp_test_sk_runtimeSmoke0123456789abcdef';
 const calls = [];
@@ -39,7 +39,7 @@ assert.equal(session.token, 't1');
 const headers = new Headers(calls[0].init.headers);
 assert.match(headers.get('idempotency-key'), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 assert.equal(headers.get('authorization'), `Bearer ${KEY}`);
-assert.match(headers.get('user-agent'), /^CoolPay-Node\/1\.0\.0 \(Node\.js /);
+assert.match(headers.get('user-agent'), /^CoolPay-Node\/1\.0\.1 \(Node\.js /);
 
 // Error mapping and a retry after 429.
 answers.push({ status: 429, body: { errorCode: 'rate_limited', message: 'Too many' }, headers: { 'retry-after': '0' } });

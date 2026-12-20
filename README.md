@@ -1,4 +1,4 @@
-# @coolpay-id/node
+# @cool-payment/node
 
 SDK resmi CoolPay untuk Node.js dan TypeScript. Dengan SDK ini server Anda bisa:
 
@@ -22,7 +22,7 @@ Fitur SDK:
 ## Instalasi
 
 ```bash
-npm install @coolpay-id/node
+npm install @cool-payment/node
 ```
 
 Simpan kunci di variabel lingkungan server, misalnya:
@@ -47,7 +47,7 @@ Alurnya tiga langkah:
 
 ```ts
 import express from 'express';
-import { CoolPay, buildCheckoutItems } from '@coolpay-id/node';
+import { CoolPay, buildCheckoutItems } from '@cool-payment/node';
 
 const coolpay = new CoolPay(process.env.COOLPAY_SECRET_KEY!);
 const app = express();
@@ -134,7 +134,7 @@ Di route callback, pakai `express.raw()`, bukan `express.json()`:
 
 ```ts
 import express from 'express';
-import { CoolPay, CoolPaySignatureError } from '@coolpay-id/node';
+import { CoolPay, CoolPaySignatureError } from '@cool-payment/node';
 
 const coolpay = new CoolPay(process.env.COOLPAY_SECRET_KEY!);
 // Callback secret kedua mode. Nilai kosong atau undefined dilewati, jadi secret yang belum diisi tidak jadi masalah.
@@ -191,7 +191,7 @@ Daftarkan route callback sebelum `app.use(express.json())`, atau pastikan `expre
 
 ```ts
 // app/api/coolpay/callback/route.ts
-import { CoolPay, CoolPaySignatureError, type CoolPayEvent } from '@coolpay-id/node';
+import { CoolPay, CoolPaySignatureError, type CoolPayEvent } from '@cool-payment/node';
 
 export const runtime = 'nodejs';
 const coolpay = new CoolPay(process.env.COOLPAY_SECRET_KEY!);
@@ -463,7 +463,7 @@ Semua error dari panggilan API adalah turunan `CoolPayError`.
 | `CoolPaySignatureError` | Tanda tangan callback hilang, salah format, atau tidak cocok (`reason`) |
 
 ```ts
-import { CoolPayApiError, CoolPayValidationError } from '@coolpay-id/node';
+import { CoolPayApiError, CoolPayValidationError } from '@cool-payment/node';
 
 try {
   await coolpay.checkoutSessions.create(params, { idempotencyKey });

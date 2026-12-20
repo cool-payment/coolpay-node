@@ -277,7 +277,7 @@ describe('request building', () => {
     });
     await coolpay.paymentMethods.list();
     const ua = calls[0]!.headers['user-agent']!;
-    expect(ua).toMatch(/^CoolPay-Node\/1\.0\.0 \(.+\) Toko-KuX-Evil:-1\/2\.1\.0 \(\+https:\/\/tokoku\.example\)$/);
+    expect(ua).toMatch(/^CoolPay-Node\/1\.0\.1 \(.+\) Toko-KuX-Evil:-1\/2\.1\.0 \(\+https:\/\/tokoku\.example\)$/);
     expect(ua).not.toMatch(/[\r\n]/);
     expect(() => new CoolPay(TEST_KEY, { appInfo: { name: '', version: '1' } })).toThrow(/appInfo/);
   });

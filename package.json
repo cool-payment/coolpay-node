@@ -1,6 +1,6 @@
 {
-  "name": "@coolpay-id/node",
-  "version": "1.0.0",
+  "name": "@cool-payment/node",
+  "version": "1.0.1",
   "description": "Library Node.js dan TypeScript resmi untuk menerima pembayaran CoolPay.",
   "license": "MIT",
   "author": "PT Hobicode Teknologi Indonesia",
