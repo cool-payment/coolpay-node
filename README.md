@@ -601,6 +601,16 @@ COOLPAY_ENV_FILE=/path/ke/merchant.env npm run test:e2e  # Playwright, Chromium 
 
 URL callback akun harus `http://localhost:8085/coolpay/callback`.
 
+## Pakai AI?
+
+Coding dengan asisten AI seperti Claude Code, Codex, Cursor, Gemini CLI, atau GitHub Copilot? Pasang skill CoolPay di folder proyek Anda. Skill ini menuntun AI memasang library ini dengan benar: API key tetap di server, callback diperiksa, dan hasilnya diuji di sandbox.
+
+```bash
+npx skills add cool-payment/skills
+```
+
+Panduan lengkap: [coolpay.id/docs/ai-coding](https://coolpay.id/docs/ai-coding).
+
 ## Pengembangan
 
 ```bash
